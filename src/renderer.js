@@ -1,4 +1,4 @@
-import { EL, ELEMENTS, STATE } from './elements.js?v=5.5';
+import { EL, ELEMENTS, STATE } from './elements.js?v=5.6';
 
 export const VIEW_MODES = [
   { id: 0, name: 'Fancy', short: 'FNC', desc: 'Billowy clouds, fire glow, Cherenkov shimmer, and thermal tint' },
@@ -85,6 +85,13 @@ export class Renderer {
     this.buf32 = null;
     this.width = 0;
     this.height = 0;
+    this.lastVisualVersion = -1;
+    this.lastViewMode = -1;
+    this.lastTheme = '';
+    this.lastHighlight = -2;
+    this.lastShowRad = false;
+    this.lastWasBlank = false;
+    this.overlayDirty = false;
   }
 
   ensureSize(w, h) {
@@ -95,6 +102,8 @@ export class Renderer {
     this.canvas.height = h;
     this.imageData = this.ctx.createImageData(w, h);
     this.buf32 = new Uint32Array(this.imageData.data.buffer);
+    this.lastVisualVersion = -1;
+    this.lastWasBlank = false;
     if (this.glowCanvas) {
       this.glowCanvas.width = Math.max(1, w >> 2);
       this.glowCanvas.height = Math.max(1, h >> 2);
@@ -109,21 +118,88 @@ export class Renderer {
 
   render(sim, settings, highlightElemId = -1) {
     this.ensureSize(sim.width, sim.height);
+    const mode = settings.viewMode ?? 0;
+    const showRad = Boolean(settings.showRadiation) || mode === 9;
+    const theme = settings.theme || 'dark';
+    const visVer = sim.visualVersion ?? sim.tickCount;
+
+    // Skip redundant buffer rebuild + putImageData when simulation & render flags haven't changed
+    if (
+      this.lastVisualVersion === visVer &&
+      this.lastViewMode === mode &&
+      this.lastTheme === theme &&
+      this.lastHighlight === highlightElemId &&
+      this.lastShowRad === showRad &&
+      mode !== 0 && mode !== 5
+    ) {
+      return;
+    }
+
     const buf = this.buf32;
     const w = sim.width;
     const h = sim.height;
-    const mode = settings.viewMode ?? 0;
     const useNoise = settings.particleNoise !== false && mode !== 7;
     const useGlow = settings.glowEnabled !== false && (mode === 0 || mode === 5);
     const cloudBlend = mode === 0 || mode === 5;
-    const showRad = Boolean(settings.showRadiation) || mode === 9;
-    const [bgR, bgG, bgB] = this.getBgRgb(settings.theme);
+    const [bgR, bgG, bgB] = this.getBgRgb(theme);
     const bgPacked = pack(bgR, bgG, bgB);
+    const flash = sim.blueFlash || 0;
+
+    // Fast blank-canvas short-circuit: 0 loop iterations & skip putImageData when already blank
+    if (
+      sim.particleCount === 0 &&
+      flash <= 0.02 &&
+      !sim.radFieldDirty &&
+      !sim.airDirty &&
+      !sim.heatDirty &&
+      mode !== 2 &&
+      mode !== 3 &&
+      mode !== 4
+    ) {
+      if (
+        this.lastWasBlank &&
+        this.lastTheme === theme &&
+        this.lastViewMode === mode &&
+        this.lastShowRad === showRad
+      ) {
+        return;
+      }
+      buf.fill(bgPacked);
+      this.ctx.putImageData(this.imageData, 0, 0);
+      this.lastWasBlank = true;
+      this.lastVisualVersion = visVer;
+      this.lastViewMode = mode;
+      this.lastTheme = theme;
+      this.lastHighlight = highlightElemId;
+      this.lastShowRad = showRad;
+      return;
+    }
+
+    if (
+      this.lastVisualVersion === visVer &&
+      this.lastViewMode === mode &&
+      this.lastTheme === theme &&
+      this.lastHighlight === highlightElemId &&
+      this.lastShowRad === showRad
+    ) {
+      return;
+    }
+
+    this.lastWasBlank = false;
+    this.lastVisualVersion = visVer;
+    this.lastViewMode = mode;
+    this.lastTheme = theme;
+    this.lastHighlight = highlightElemId;
+    this.lastShowRad = showRad;
+
     const tick = sim.tickCount;
     const type = sim.type;
     const radField = sim.radField;
     const aw = sim.aw;
-    const flash = sim.blueFlash || 0;
+    const simpleBg = mode !== 2 && mode !== 3 && mode !== 4 && !showRad && flash <= 0.02;
+    if (simpleBg) {
+      buf.fill(bgPacked);
+    }
 
     for (let y = 0; y < h; y++) {
       const row = y * w;
@@ -131,9 +207,9 @@ export class Renderer {
       for (let x = 0; x < w; x++) {
         const i = row + x;
         const t = type[i];
-        const ai = ayRow + (x >> 2);
-
         if (t === EL.EMPT) {
+          if (simpleBg) continue;
+          const ai = ayRow + (x >> 2);
           if (mode === 2) {
             buf[i] = tempToColor(sim.temp[i]);
           } else if (mode === 3) {
@@ -159,10 +235,11 @@ export class Renderer {
               buf[i] = bgPacked;
             }
           } else {
-            buf[i] = bgPacked;
+            buf[i] = pack(bgR + flash * 55, bgG + flash * 165, bgB + flash * 255);
           }
           continue;
         }
+        const ai = ayRow + (x >> 2);
 
         const el = ELEMENTS[t];
         let r = el.r;
@@ -355,13 +432,60 @@ export class Renderer {
     }
   }
 
-  renderOverlay(sim, state) {
+  renderOverlay(sim, state, metrics = null) {
     if (!this.octx || !this.overlayCanvas) return;
     const oc = this.overlayCanvas;
-    const rect = this.canvas.getBoundingClientRect();
-    const dpr = window.devicePixelRatio || 1;
-    const targetW = Math.max(1, Math.round(rect.width * dpr));
-    const targetH = Math.max(1, Math.round(rect.height * dpr));
+    const showRad = Boolean(state.settings.showRadiation) || state.settings.viewMode === 9;
+    const needsOverlay =
+      sim.blueFlash > 0.02 ||
+      (showRad && sim.radCount > 0) ||
+      state.settings.showDebug ||
+      Boolean(state.shapePreview) ||
+      (state.toolMode === 'paste' && Boolean(state.activeStamp) && state.cursor.inside) ||
+      (state.zoomLoupe && state.cursor.inside);
+
+    // Skip overlay clearRect & compositing completely when no heavy overlay is active
+    if (!needsOverlay) {
+      if (this.overlayDirty) {
+        this.octx.clearRect(0, 0, oc.width, oc.height);
+        this.overlayDirty = false;
+      }
+      if (!oc.hidden) oc.hidden = true;
+      return;
+    }
+
+    if (oc.hidden) oc.hidden = false;
+    // Cap overlay canvas at 1x CSS pixels (4x fewer pixels at DPR=2, eliminates multi-million-pixel clearRect stalls)
+    const dpr = 1;
+    let frameW, frameH, drawW, drawH, offX, offY;
+    if (metrics) {
+      frameW = metrics.frameW;
+      frameH = metrics.frameH;
+      drawW = metrics.drawW;
+      drawH = metrics.drawH;
+      offX = metrics.offX;
+      offY = metrics.offY;
+    } else {
+      const rect = this.canvas.getBoundingClientRect();
+      frameW = rect.width;
+      frameH = rect.height;
+      const canvasAspect = sim.width / sim.height;
+      const ocAspect = frameW / Math.max(1, frameH);
+      drawW = frameW;
+      drawH = frameH;
+      offX = 0;
+      offY = 0;
+      if (ocAspect > canvasAspect) {
+        drawW = frameH * canvasAspect;
+        offX = (frameW - drawW) * 0.5;
+      } else {
+        drawH = frameW / canvasAspect;
+        offY = (frameH - drawH) * 0.5;
+      }
+    }
+
+    const targetW = Math.max(1, Math.round(frameW));
+    const targetH = Math.max(1, Math.round(frameH));
     if (oc.width !== targetW || oc.height !== targetH) {
       oc.width = targetW;
       oc.height = targetH;
@@ -369,20 +493,7 @@ export class Renderer {
 
     const ctx = this.octx;
     ctx.clearRect(0, 0, oc.width, oc.height);
-
-    const canvasAspect = sim.width / sim.height;
-    const ocAspect = oc.width / oc.height;
-    let drawW = oc.width;
-    let drawH = oc.height;
-    let offX = 0;
-    let offY = 0;
-    if (ocAspect > canvasAspect) {
-      drawW = oc.height * canvasAspect;
-      offX = (oc.width - drawW) * 0.5;
-    } else {
-      drawH = oc.width / canvasAspect;
-      offY = (oc.height - drawH) * 0.5;
-    }
+    this.overlayDirty = true;
 
     const scaleX = drawW / sim.width;
     const scaleY = drawH / sim.height;
@@ -405,7 +516,6 @@ export class Renderer {
     }
 
     // Live bouncing Radiation Rays overlay (only visible when toggled ON or in Nuclear view mode)
-    const showRad = Boolean(state.settings.showRadiation) || state.settings.viewMode === 9;
     if (showRad && sim.radCount > 0) {
       ctx.save();
       ctx.lineWidth = Math.max(1.2, dpr * 1.1);
@@ -478,43 +588,6 @@ export class Renderer {
       ctx.lineWidth = Math.max(1.5, dpr);
       ctx.setLineDash([4 * dpr, 4 * dpr]);
       ctx.strokeRect(sx, sy, rw * scaleX, rh * scaleY);
-      ctx.restore();
-    }
-
-    if (state.settings.showCursor && state.cursor.inside && state.toolMode !== 'paste') {
-      const cx = toPxX(state.cursor.x + 0.5);
-      const cy = toPxY(state.cursor.y + 0.5);
-      const r = Math.max(0.5, state.brushSize);
-      const rx = r * scaleX;
-      const ry = r * scaleY;
-
-      ctx.save();
-      ctx.strokeStyle = state.settings.theme === 'light' ? 'rgba(20, 24, 34, 0.78)' : 'rgba(255, 255, 255, 0.78)';
-      ctx.lineWidth = Math.max(1, dpr);
-
-      if (state.toolMode === 'sample' || state.toolMode === 'fill') {
-        ctx.beginPath();
-        ctx.moveTo(cx - 7 * dpr, cy);
-        ctx.lineTo(cx + 7 * dpr, cy);
-        ctx.moveTo(cx, cy - 7 * dpr);
-        ctx.lineTo(cx, cy + 7 * dpr);
-        ctx.stroke();
-      } else if (state.brushShape === 'square') {
-        ctx.strokeRect(cx - rx, cy - ry, rx * 2, ry * 2);
-      } else if (state.brushShape === 'diamond') {
-        ctx.beginPath();
-        ctx.moveTo(cx, cy - ry);
-        ctx.lineTo(cx + rx, cy);
-        ctx.lineTo(cx, cy + ry);
-        ctx.lineTo(cx - rx, cy);
-        ctx.closePath();
-        ctx.stroke();
-      } else {
-        if (state.brushShape === 'spray') ctx.setLineDash([3 * dpr, 3 * dpr]);
-        ctx.beginPath();
-        ctx.ellipse(cx, cy, Math.max(2 * dpr, rx), Math.max(2 * dpr, ry), 0, 0, Math.PI * 2);
-        ctx.stroke();
-      }
       ctx.restore();
     }
 

@@ -1,16 +1,16 @@
-import { SoundEngine } from './audio.js?v=5.5';
-import { CATEGORIES, EL, ELEMENTS } from './elements.js?v=5.5';
-import { PRESETS } from './presets.js?v=5.5';
-import { Renderer } from './renderer.js?v=5.5';
+import { SoundEngine } from './audio.js?v=5.6';
+import { CATEGORIES, EL, ELEMENTS } from './elements.js?v=5.6';
+import { PRESETS } from './presets.js?v=5.6';
+import { Renderer } from './renderer.js?v=5.6';
 import {
   GRAVITY_MODES,
   RESOLUTION_PRESETS,
   formatTemp,
   loadSettings,
   saveSettings,
-} from './settings.js?v=5.5';
-import { Simulation } from './simulation.js?v=5.5';
-import { BRUSH_SHAPES, drawFilledRect, drawLineStroke, floodFill, paintBrush } from './tools.js?v=5.5';
+} from './settings.js?v=5.6';
+import { Simulation } from './simulation.js?v=5.6';
+import { BRUSH_SHAPES, drawFilledRect, drawLineStroke, floodFill, paintBrush } from './tools.js?v=5.6';
 import {
   bindSettingsDialog,
   installDialogFallbacks,
@@ -24,7 +24,7 @@ import {
   saveFavorites,
   saveStamps,
   syncSliderValue,
-} from './ui.js?v=5.5';
+} from './ui.js?v=5.6';
 
 const SHAPE_LABELS = {
   circle: '● Circle',
@@ -39,9 +39,63 @@ const sim = new Simulation(resPreset.width, resPreset.height, settings);
 
 const simCanvas = document.getElementById('sim-canvas');
 const overlayCanvas = document.getElementById('overlay-canvas');
+const canvasFrame = document.getElementById('canvas-frame');
+const brushCursor = document.getElementById('brush-cursor');
 const renderer = new Renderer(simCanvas, overlayCanvas);
 const sound = new SoundEngine();
 sound.configure(settings.soundEnabled, settings.soundVolume);
+
+const canvasMetrics = {
+  left: 0,
+  top: 0,
+  frameW: 320,
+  frameH: 200,
+  frameOffX: 0,
+  frameOffY: 0,
+  drawW: 320,
+  drawH: 200,
+  offX: 0,
+  offY: 0,
+  scaleX: 1,
+  scaleY: 1,
+};
+
+function updateCanvasMetrics() {
+  const rect = simCanvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const frameRect = canvasFrame ? canvasFrame.getBoundingClientRect() : rect;
+  const canvasAspect = sim.width / sim.height;
+  const rectAspect = rect.width / rect.height;
+  let drawW = rect.width;
+  let drawH = rect.height;
+  let offX = 0;
+  let offY = 0;
+  if (rectAspect > canvasAspect) {
+    drawW = rect.height * canvasAspect;
+    offX = (rect.width - drawW) * 0.5;
+  } else {
+    drawH = rect.width / canvasAspect;
+    offY = (rect.height - drawH) * 0.5;
+  }
+  canvasMetrics.left = rect.left;
+  canvasMetrics.top = rect.top;
+  canvasMetrics.frameW = rect.width;
+  canvasMetrics.frameH = rect.height;
+  canvasMetrics.frameOffX = rect.left - frameRect.left;
+  canvasMetrics.frameOffY = rect.top - frameRect.top;
+  canvasMetrics.drawW = drawW;
+  canvasMetrics.drawH = drawH;
+  canvasMetrics.offX = offX;
+  canvasMetrics.offY = offY;
+  canvasMetrics.scaleX = drawW / sim.width;
+  canvasMetrics.scaleY = drawH / sim.height;
+}
+
+if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(updateCanvasMetrics).observe(simCanvas);
+}
+window.addEventListener('resize', updateCanvasMetrics);
+window.addEventListener('scroll', updateCanvasMetrics, { passive: true });
 
 sim.onEvent = (type, intensity) => sound.play(type, intensity);
 
@@ -229,12 +283,14 @@ function setBrushSize(newSize) {
   document.querySelectorAll('.dot-btn').forEach((btn) => {
     btn.classList.toggle('active', Number(btn.dataset.size) === state.brushSize);
   });
+  updateBrushCursorStyle();
 }
 
 function cycleBrushShape() {
   const idx = BRUSH_SHAPES.indexOf(state.brushShape);
   state.brushShape = BRUSH_SHAPES[(idx + 1) % BRUSH_SHAPES.length];
   brushShapeLabel.textContent = SHAPE_LABELS[state.brushShape];
+  updateBrushCursorStyle();
 }
 
 function setToolMode(mode) {
@@ -243,6 +299,7 @@ function setToolMode(mode) {
     b.classList.toggle('active', b.dataset.mode === mode);
   });
   stampBar.hidden = mode !== 'paste';
+  updateBrushCursorStyle();
 }
 
 function togglePause(force = null) {
@@ -251,13 +308,14 @@ function togglePause(force = null) {
   btn.setAttribute('aria-pressed', String(state.paused));
   document.getElementById('play-icon').textContent = state.paused ? '▶' : '⏸';
   document.getElementById('play-label').textContent = state.paused ? 'Play' : 'Pause';
-  updateHud();
+  updateHud(performance.now(), true);
 }
 
 // Settings modal wiring
 const settingsApi = bindSettingsDialog(settingsDialog, settings, {
   onApply: () => {
     updateThemeAndHud();
+    updateBrushCursorStyle();
     refreshElements();
     refreshViewModes();
   },
@@ -266,6 +324,9 @@ const settingsApi = bindSettingsDialog(settingsDialog, settings, {
     sim.resize(p.width, p.height);
     PRESETS[0].build(sim);
     sim.recountParticles();
+    sim.markAllChunks();
+    updateCanvasMetrics();
+    updateBrushCursorStyle();
   },
   onClearStamps: () => {
     state.stamps = [];
@@ -699,29 +760,52 @@ searchInput.addEventListener('input', () => {
   refreshElements();
 });
 
-// --- Canvas Pointer & Drawing Interaction ---
-function clientToGrid(clientX, clientY) {
-  const rect = simCanvas.getBoundingClientRect();
-  // Account for object-fit: contain aspect ratio inside canvas element
-  const canvasAspect = sim.width / sim.height;
-  const rectAspect = rect.width / rect.height;
-  let drawW = rect.width;
-  let drawH = rect.height;
-  let offX = 0;
-  let offY = 0;
-  if (rectAspect > canvasAspect) {
-    drawW = rect.height * canvasAspect;
-    offX = (rect.width - drawW) * 0.5;
-  } else {
-    drawH = rect.width / canvasAspect;
-    offY = (rect.height - drawH) * 0.5;
+// --- Canvas Pointer & Zero-Lag Brush Cursor ---
+function updateBrushCursorStyle() {
+  if (!brushCursor) return;
+  if (!settings.showCursor || !state.cursor.inside || state.toolMode === 'paste') {
+    brushCursor.hidden = true;
+    return;
   }
+  const isCross = state.toolMode === 'sample' || state.toolMode === 'fill';
+  const shapeClass = isCross ? 'shape-crosshair' : `shape-${state.brushShape}`;
+  const themeClass = settings.theme === 'light' ? ' theme-light' : '';
+  brushCursor.className = `brush-cursor ${shapeClass}${themeClass}`;
 
-  const gx = Math.floor(((clientX - rect.left - offX) / drawW) * sim.width);
-  const gy = Math.floor(((clientY - rect.top - offY) / drawH) * sim.height);
+  let w, h, rot = '';
+  if (isCross) {
+    w = 14;
+    h = 14;
+  } else {
+    const r = Math.max(0.5, state.brushSize);
+    w = Math.max(4, Math.round(r * 2 * canvasMetrics.scaleX));
+    h = Math.max(4, Math.round(r * 2 * canvasMetrics.scaleY));
+    if (state.brushShape === 'diamond') {
+      w = Math.max(4, Math.round(w * 0.7071));
+      h = Math.max(4, Math.round(h * 0.7071));
+      rot = ' rotate(45deg)';
+    }
+  }
+  brushCursor.style.width = `${w}px`;
+  brushCursor.style.height = `${h}px`;
+
+  const cx = (state.cursor.rawX ?? (canvasMetrics.offX + (state.cursor.x + 0.5) * canvasMetrics.scaleX)) + (canvasMetrics.frameOffX || 0);
+  const cy = (state.cursor.rawY ?? (canvasMetrics.offY + (state.cursor.y + 0.5) * canvasMetrics.scaleY)) + (canvasMetrics.frameOffY || 0);
+  brushCursor.style.transform = `translate3d(${(cx - w * 0.5).toFixed(1)}px, ${(cy - h * 0.5).toFixed(1)}px, 0)${rot}`;
+  brushCursor.hidden = false;
+}
+
+function clientToGrid(clientX, clientY) {
+  if (canvasMetrics.frameW <= 0) updateCanvasMetrics();
+  const relX = clientX - canvasMetrics.left;
+  const relY = clientY - canvasMetrics.top;
+  const gx = Math.floor(((relX - canvasMetrics.offX) / canvasMetrics.drawW) * sim.width);
+  const gy = Math.floor(((relY - canvasMetrics.offY) / canvasMetrics.drawH) * sim.height);
   return {
     x: Math.max(0, Math.min(sim.width - 1, gx)),
     y: Math.max(0, Math.min(sim.height - 1, gy)),
+    rawX: relX,
+    rawY: relY,
   };
 }
 
@@ -737,8 +821,10 @@ simCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
 simCanvas.addEventListener('pointerdown', (e) => {
   sound.unlock();
+  updateCanvasMetrics();
   const pt = clientToGrid(e.clientX, e.clientY);
   state.cursor = { ...pt, inside: true };
+  updateBrushCursorStyle();
 
   // Middle click or right-click sample mode
   if (e.button === 1 || (e.button === 2 && settings.rightClickMode === 'sample') || state.toolMode === 'sample') {
@@ -798,6 +884,7 @@ simCanvas.addEventListener('pointerdown', (e) => {
 simCanvas.addEventListener('pointermove', (e) => {
   const pt = clientToGrid(e.clientX, e.clientY);
   state.cursor = { ...pt, inside: true };
+  updateBrushCursorStyle();
 
   if (!state.drawing.active) return;
 
@@ -855,6 +942,7 @@ simCanvas.addEventListener('pointerup', finishStroke);
 simCanvas.addEventListener('pointercancel', finishStroke);
 simCanvas.addEventListener('pointerleave', () => {
   state.cursor.inside = false;
+  updateBrushCursorStyle();
 });
 
 simCanvas.addEventListener('wheel', (e) => {
@@ -862,6 +950,7 @@ simCanvas.addEventListener('wheel', (e) => {
   const dir = e.deltaY < 0 ? 1 : -1;
   if (settings.wheelAction === 'brush') {
     setBrushSize(state.brushSize + dir * (state.brushSize >= 10 ? 2 : 1));
+    updateBrushCursorStyle();
   } else if (settings.wheelAction === 'zoom') {
     state.zoomLoupe = dir > 0;
     document.getElementById('btn-zoom-loupe').setAttribute('aria-pressed', String(state.zoomLoupe));
@@ -992,9 +1081,30 @@ window.addEventListener('keydown', (e) => {
 let fpsFrames = 0;
 let fpsLastTime = performance.now();
 let currentFps = 60;
+let lastHudTextTime = 0;
 
-function updateHud() {
+const hudStatusEl = document.getElementById('hud-status');
+const hudCoordsEl = document.getElementById('hud-coords');
+const hudHoverEl = document.getElementById('hud-hover');
+const hudTempEl = document.getElementById('hud-temp');
+const hudPressEl = document.getElementById('hud-press');
+const hudRadEl = document.getElementById('hud-rad');
+const hudPartsEl = document.getElementById('hud-parts');
+const fpsBadgeEl = document.getElementById('fps-badge');
+const hudPrev = { status: '', coords: '', hover: '', temp: '', press: '', rad: '', radHidden: true, parts: '' };
+
+function setTextIfChanged(el, key, value) {
+  if (hudPrev[key] !== value) {
+    hudPrev[key] = value;
+    el.textContent = value;
+  }
+}
+
+function updateHud(now = performance.now(), force = false) {
   if (!settings.showHud) return;
+  if (!force && now - lastHudTextTime < 65) return;
+  lastHudTextTime = now;
+
   const cx = state.cursor.x;
   const cy = state.cursor.y;
   const i = sim.idx(cx, cy);
@@ -1002,19 +1112,21 @@ function updateHud() {
   const el = ELEMENTS[t] || ELEMENTS[0];
   const air = sim.getAirAt(cx, cy);
 
-  document.getElementById('hud-status').textContent = state.paused ? 'PAUSED' : 'RUN';
-  document.getElementById('hud-coords').textContent = `X:${cx} Y:${cy}`;
-  document.getElementById('hud-hover').textContent = t === EL.EMPT ? 'Empty' : `${el.code} (${el.name})`;
-  document.getElementById('hud-temp').textContent = formatTemp(sim.temp[i], settings.tempUnit);
-  document.getElementById('hud-press').textContent = `P:${air.pressure.toFixed(2)}`;
-  const hudRad = document.getElementById('hud-rad');
-  if (settings.showRadiation || settings.viewMode === 9) {
-    hudRad.hidden = false;
-    hudRad.textContent = `Rad:${sim.getRadAt(cx, cy).toFixed(1)} (${sim.radCount})`;
-  } else {
-    hudRad.hidden = true;
+  setTextIfChanged(hudStatusEl, 'status', state.paused ? 'PAUSED' : 'RUN');
+  setTextIfChanged(hudCoordsEl, 'coords', `X:${cx} Y:${cy}`);
+  setTextIfChanged(hudHoverEl, 'hover', t === EL.EMPT ? 'Empty' : `${el.code} (${el.name})`);
+  setTextIfChanged(hudTempEl, 'temp', formatTemp(sim.temp[i], settings.tempUnit));
+  setTextIfChanged(hudPressEl, 'press', `P:${air.pressure.toFixed(2)}`);
+
+  const showRadChip = Boolean(settings.showRadiation || settings.viewMode === 9);
+  if (hudPrev.radHidden !== !showRadChip) {
+    hudPrev.radHidden = !showRadChip;
+    hudRadEl.hidden = !showRadChip;
   }
-  document.getElementById('hud-parts').textContent = `Parts:${sim.particleCount.toLocaleString()}`;
+  if (showRadChip) {
+    setTextIfChanged(hudRadEl, 'rad', `Rad:${sim.getRadAt(cx, cy).toFixed(1)} (${sim.radCount})`);
+  }
+  setTextIfChanged(hudPartsEl, 'parts', `Parts:${sim.particleCount.toLocaleString()}`);
 }
 
 function frame(now) {
@@ -1029,19 +1141,20 @@ function frame(now) {
   }
 
   renderer.render(sim, settings, state.highlightElem ? state.primaryId : -1);
-  renderer.renderOverlay(sim, state);
-  updateHud();
+  renderer.renderOverlay(sim, state, canvasMetrics);
+  updateHud(now);
 
   fpsFrames++;
   if (now - fpsLastTime >= 400) {
     currentFps = Math.round((fpsFrames * 1000) / (now - fpsLastTime));
     fpsFrames = 0;
     fpsLastTime = now;
-    document.getElementById('fps-badge').textContent = `FPS: ${currentFps}`;
+    fpsBadgeEl.textContent = `FPS: ${currentFps}`;
   }
 }
 
 // Initial UI setup
+updateCanvasMetrics();
 setBrushSize(6);
 updateThemeAndHud();
 updateActiveSwatches();

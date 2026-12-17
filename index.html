@@ -8,7 +8,7 @@
   <title>PowderForge — Falling Sand &amp; Physics Sandbox</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="manifest" href="/site.webmanifest">
-  <link rel="stylesheet" href="styles/main.css?v=5.5">
+  <link rel="stylesheet" href="styles/main.css?v=5.6">
 </head>
 <body>
   <div class="app-shell">
@@ -98,7 +98,8 @@
       <section class="stage-area" aria-label="Simulation viewport">
         <div class="canvas-frame" id="canvas-frame">
           <canvas id="sim-canvas" width="320" height="200" tabindex="0" aria-label="Particle simulation canvas"></canvas>
-          <canvas id="overlay-canvas" aria-hidden="true"></canvas>
+          <canvas id="overlay-canvas" aria-hidden="true" hidden></canvas>
+          <div id="brush-cursor" class="brush-cursor shape-circle" aria-hidden="true" hidden></div>
 
           <!-- Powder Toy Top-Left Live HUD -->
           <div class="hud-overlay" id="hud-overlay">
@@ -621,6 +622,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="src/main.js?v=5.5"></script>
+  <script type="module" src="src/main.js?v=5.6"></script>
 </body>
 </html>

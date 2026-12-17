@@ -1,5 +1,5 @@
-import { CATEGORIES, ELEMENTS, STATE } from './elements.js?v=5.5';
-import { VIEW_MODES } from './renderer.js?v=5.5';
+import { CATEGORIES, ELEMENTS, STATE } from './elements.js?v=5.6';
+import { VIEW_MODES } from './renderer.js?v=5.6';
 import {
   EDGE_MODES,
   GRAVITY_MODES,
@@ -7,7 +7,7 @@ import {
   formatTemp,
   resetSettings,
   saveSettings,
-} from './settings.js?v=5.5';
+} from './settings.js?v=5.6';
 
 const FAV_KEY = 'powderforge_favorites_v1';
 const STAMPS_KEY = 'powderforge_stamps_v1';

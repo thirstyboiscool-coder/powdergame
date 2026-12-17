@@ -321,6 +321,7 @@ input[type="text"] {
   overflow: hidden;
   display: grid;
   place-items: center;
+  contain: strict;
 }
 
 #sim-canvas {
@@ -334,8 +335,6 @@ input[type="text"] {
   image-rendering: pixelated;
   image-rendering: crisp-edges;
   border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  box-shadow: var(--shadow);
   touch-action: none;
   cursor: crosshair;
 }
@@ -346,6 +345,47 @@ input[type="text"] {
   width: 100%;
   height: 100%;
   pointer-events: none;
+}
+
+#overlay-canvas[hidden] {
+  display: none;
+}
+
+.brush-cursor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  will-change: transform;
+  border: 1.5px solid rgba(255, 255, 255, 0.82);
+  box-sizing: border-box;
+  z-index: 3;
+}
+
+.brush-cursor[hidden] {
+  display: none;
+}
+
+.brush-cursor.theme-light {
+  border-color: rgba(20, 24, 34, 0.82);
+}
+
+.brush-cursor.shape-circle {
+  border-radius: 50%;
+}
+
+.brush-cursor.shape-square {
+  border-radius: 0;
+}
+
+.brush-cursor.shape-spray {
+  border-radius: 50%;
+  border-style: dashed;
+}
+
+.brush-cursor.shape-crosshair {
+  border-radius: 50%;
+  border-style: dotted;
 }
 
 /* HUD & Quick Toggles */
@@ -371,7 +411,6 @@ input[type="text"] {
   border-radius: 4px;
   background: var(--hud-bg);
   border: 1px solid var(--border);
-  backdrop-filter: blur(4px);
 }
 
 .quick-toggles {

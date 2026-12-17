@@ -1,4 +1,4 @@
-import { EL, ELEMENTS, STATE } from './elements.js?v=5.5';
+import { EL, ELEMENTS, STATE } from './elements.js?v=5.6';
 
 const DX4 = [0, 1, 0, -1];
 const DY4 = [-1, 0, 1, 0];
@@ -37,6 +37,11 @@ export class Simulation {
     this.blueFlash = 0;
     this.flashX = 0;
     this.flashY = 0;
+    this.visualVersion = 1;
+    this.airDirty = false;
+    this.heatDirty = false;
+    this.radFieldDirty = false;
+    this.hasActiveChunks = false;
 
     this.resize(width, height);
   }
@@ -129,9 +134,15 @@ export class Simulation {
     this.chunkActive.fill(0);
     this.chunkNext.fill(0);
     this.particleCount = 0;
+    this.airDirty = false;
+    this.heatDirty = false;
+    this.radFieldDirty = false;
+    this.hasActiveChunks = false;
+    this.visualVersion++;
   }
 
   markChunk(x, y) {
+    this.hasActiveChunks = true;
     const cx = x >> 3;
     const cy = y >> 3;
     const x0 = cx > 0 ? cx - 1 : 0;
@@ -150,6 +161,10 @@ export class Simulation {
   markAllChunks() {
     this.chunkActive.fill(1);
     this.chunkNext.fill(1);
+    this.hasActiveChunks = true;
+    this.airDirty = true;
+    this.heatDirty = true;
+    this.visualVersion++;
   }
 
   inBounds(x, y) {
@@ -240,6 +255,8 @@ export class Simulation {
 
   spawnRadiationRay(x, y, energy = 1.0, life = 75, vx = null, vy = null) {
     if (this.settings.radiationEnabled === false) return;
+    this.radFieldDirty = true;
+    this.visualVersion++;
     if (this.radCount >= MAX_RAD_RAYS) {
       // Overwrite a random slot when saturated so new bursts always appear
       const slot = this.randInt(MAX_RAD_RAYS);
@@ -284,6 +301,8 @@ export class Simulation {
     if (!el || el.state === STATE.TOOL) return false;
 
     this.markChunk(x, y);
+    this.heatDirty = true;
+    this.visualVersion++;
 
     const prev = this.type[i];
     if (elemId === EL.EMPT) {
@@ -416,6 +435,8 @@ export class Simulation {
   }
 
   addAirForce(x, y, dvx, dvy, dpress = 0, radius = 1) {
+    this.airDirty = true;
+    this.visualVersion++;
     const cx = x >> 2;
     const cy = y >> 2;
     for (let dy = -radius; dy <= radius; dy++) {
@@ -437,6 +458,9 @@ export class Simulation {
 
   // --- Explosion / Shockwave ---
   explode(cx, cy, radius, power = 1.0, heat = 1200, fireChance = 0.55) {
+    this.airDirty = true;
+    this.heatDirty = true;
+    this.visualVersion++;
     const mult = this.settings.explosionPower ?? 1.0;
     const r = Math.max(2, Math.round(radius * Math.sqrt(mult)));
     const pScale = power * mult;
@@ -623,18 +647,33 @@ export class Simulation {
   stepRadiationRays() {
     if (this.blueFlash > 0) {
       this.blueFlash = Math.max(0, this.blueFlash - 0.065);
+      this.visualVersion++;
     }
 
-    // Fast decay on the 4x4 radiation density readout grid
-    for (let ai = 0; ai < this.asize; ai++) {
-      const v = this.radField[ai];
-      if (v > 0) this.radField[ai] = v < 0.05 ? 0 : v * 0.86;
+    if (this.radFieldDirty) {
+      let anyField = false;
+      for (let ai = 0; ai < this.asize; ai++) {
+        const v = this.radField[ai];
+        if (v > 0) {
+          if (v < 0.05) {
+            this.radField[ai] = 0;
+          } else {
+            this.radField[ai] = v * 0.86;
+            anyField = true;
+          }
+        }
+      }
+      this.radFieldDirty = anyField;
+      this.visualVersion++;
     }
 
     if (this.settings.radiationEnabled === false) {
       this.radCount = 0;
       return;
     }
+    if (this.radCount === 0) return;
+    this.radFieldDirty = true;
+    this.visualVersion++;
 
     const w = this.width;
     const h = this.height;
@@ -870,27 +909,31 @@ export class Simulation {
   // --- Coarse Air & Pressure Grid ---
   updateAir() {
     if (!this.settings.airEnabled && !this.settings.pressureEnabled) return;
+    if (!this.airDirty && this.particleCount === 0) return;
 
     const aw = this.aw;
     const ah = this.ah;
     const drag = this.settings.airDrag ?? 0.985;
     const pressOn = this.settings.pressureEnabled;
 
-    this.airBlock.fill(0);
-    for (let ay = 0; ay < ah; ay++) {
-      const py = Math.min(this.height - 1, ay * 4 + 1);
-      const py1 = Math.min(this.height - 1, py + 1);
-      for (let ax = 0; ax < aw; ax++) {
-        const px = Math.min(this.width - 1, ax * 4 + 1);
-        const px1 = Math.min(this.width - 1, px + 1);
-        const t1 = this.type[py * this.width + px];
-        const t2 = this.type[py1 * this.width + px1];
-        if (ELEMENTS[t1].blocksAir && ELEMENTS[t2].blocksAir) {
-          this.airBlock[ay * aw + ax] = 1;
+    if (this.particleCount > 0) {
+      this.airBlock.fill(0);
+      for (let ay = 0; ay < ah; ay++) {
+        const py = Math.min(this.height - 1, ay * 4 + 1);
+        const py1 = Math.min(this.height - 1, py + 1);
+        for (let ax = 0; ax < aw; ax++) {
+          const px = Math.min(this.width - 1, ax * 4 + 1);
+          const px1 = Math.min(this.width - 1, px + 1);
+          const t1 = this.type[py * this.width + px];
+          const t2 = this.type[py1 * this.width + px1];
+          if (ELEMENTS[t1].blocksAir && ELEMENTS[t2].blocksAir) {
+            this.airBlock[ay * aw + ax] = 1;
+          }
         }
       }
     }
 
+    let anyAir = false;
     for (let ay = 0; ay < ah; ay++) {
       const row = ay * aw;
       for (let ax = 0; ax < aw; ax++) {
@@ -919,20 +962,34 @@ export class Simulation {
           p = 0;
         }
 
-        this.airVxNext[ai] = vx * drag;
-        this.airVyNext[ai] = vy * drag;
-        this.airPressNext[ai] = p * 0.992;
+        vx *= drag;
+        vy *= drag;
+        p *= 0.992;
+        if (vx > 0.002 || vx < -0.002 || vy > 0.002 || vy < -0.002 || p > 0.002 || p < -0.002) {
+          anyAir = true;
+        } else {
+          vx = 0;
+          vy = 0;
+          p = 0;
+        }
+
+        this.airVxNext[ai] = vx;
+        this.airVyNext[ai] = vy;
+        this.airPressNext[ai] = p;
       }
     }
 
     this.airVx.set(this.airVxNext);
     this.airVy.set(this.airVyNext);
     this.airPress.set(this.airPressNext);
+    this.airDirty = anyAir;
+    if (anyAir) this.visualVersion++;
   }
 
   // --- Thermodynamics / Heat Diffusion ---
   updateHeat() {
     if (!this.settings.heatEnabled) return;
+    if (!this.heatDirty && this.particleCount === 0) return;
 
     const w = this.width;
     const h = this.height;
@@ -940,6 +997,7 @@ export class Simulation {
     const rate = Math.min(0.45, 0.22 * (this.settings.heatSpeed ?? 1.0));
     const wrap = this.settings.edgeMode === 'wrap';
     const parity = this.tickCount & 1;
+    let anyHeat = false;
 
     for (let y = 0; y < h; y++) {
       const rowOffset = y * w;
@@ -957,19 +1015,16 @@ export class Simulation {
             this.temp[i] = amb;
             continue;
           }
+          anyHeat = true;
           curT += (amb - curT) * 0.015;
-        } else if (t === EL.HEAT) {
-          curT += (480 - curT) * 0.15;
-        } else if (t === EL.COOL) {
-          curT += (-140 - curT) * 0.15;
-        } else if (t === EL.FRZZ) {
-          curT += (-110 - curT) * 0.08;
-        } else if (t === EL.LN2) {
-          curT += (-196 - curT) * 0.04;
-        } else if (t === EL.DRYC) {
-          curT += (-90 - curT) * 0.04;
-        } else if (t === EL.LO2) {
-          curT += (-190 - curT) * 0.04;
+        } else {
+          anyHeat = true;
+          if (t === EL.HEAT) curT += (480 - curT) * 0.15;
+          else if (t === EL.COOL) curT += (-140 - curT) * 0.15;
+          else if (t === EL.FRZZ) curT += (-110 - curT) * 0.08;
+          else if (t === EL.LN2) curT += (-196 - curT) * 0.04;
+          else if (t === EL.DRYC) curT += (-90 - curT) * 0.04;
+          else if (t === EL.LO2) curT += (-190 - curT) * 0.04;
         }
 
         let delta = 0;
@@ -1005,8 +1060,15 @@ export class Simulation {
         if (this.settings.airEnabled && nextT > 260 && t !== EL.EMPT) {
           const ai = (y >> 2) * this.aw + (x >> 2);
           this.airVy[ai] = Math.max(-18, this.airVy[ai] - Math.min(0.25, (nextT - 260) * 0.00012));
+          this.airDirty = true;
         }
       }
+    }
+
+    if (!anyHeat && this.particleCount === 0) {
+      this.heatDirty = false;
+    } else if (anyHeat) {
+      this.visualVersion++;
     }
   }
 
@@ -1262,11 +1324,28 @@ export class Simulation {
   // --- Main Simulation Step (Chunk-accelerated) ---
   step() {
     this.tickCount++;
-    this.updated.fill(0);
+    if (
+      this.particleCount === 0 &&
+      this.radCount === 0 &&
+      this.blueFlash <= 0 &&
+      !this.airDirty &&
+      !this.heatDirty &&
+      !this.radFieldDirty &&
+      !this.hasActiveChunks
+    ) {
+      return;
+    }
 
     this.updateAir();
     this.stepRadiationRays();
     this.updateHeat();
+
+    if (!this.hasActiveChunks && this.particleCount === 0) {
+      return;
+    }
+
+    this.updated.fill(0);
+    this.visualVersion++;
 
     const w = this.width;
     const h = this.height;
@@ -1475,8 +1554,14 @@ export class Simulation {
       }
     }
 
-    this.chunkActive.set(this.chunkNext);
-    this.chunkNext.fill(0);
+    let nextHasChunks = false;
+    for (let k = 0; k < this.csize; k++) {
+      const a = this.chunkNext[k];
+      this.chunkActive[k] = a;
+      this.chunkNext[k] = 0;
+      if (a) nextHasChunks = true;
+    }
+    this.hasActiveChunks = nextHasChunks;
   }
 
   resolveX(x) {

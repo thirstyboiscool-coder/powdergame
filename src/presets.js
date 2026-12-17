@@ -1,5 +1,5 @@
-import { EL } from './elements.js?v=5.5';
-import { drawFilledRect, drawLineStroke, paintBrush } from './tools.js?v=5.5';
+import { EL } from './elements.js?v=5.6';
+import { drawFilledRect, drawLineStroke, paintBrush } from './tools.js?v=5.6';
 
 export const PRESETS = [
   {
