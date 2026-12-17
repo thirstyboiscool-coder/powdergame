@@ -65,6 +65,7 @@ const state = {
   highlightElem: false,
   cursor: { x: 0, y: 0, inside: false },
   drawing: { active: false, button: 0, startX: 0, startY: 0, lastX: 0, lastY: 0, tempMode: null },
+  activeCommunitySave: null,
 };
 
 // DOM References
@@ -82,6 +83,7 @@ const stampBar = document.getElementById('stamp-bar');
 const settingsDialog = document.getElementById('settings-dialog');
 const infoDialog = document.getElementById('info-dialog');
 const stampsDialog = document.getElementById('stamps-dialog');
+const communityDialog = document.getElementById('community-dialog');
 const helpDialog = document.getElementById('help-dialog');
 
 installDialogFallbacks();
@@ -472,6 +474,213 @@ document.getElementById('btn-stamp-cancel').addEventListener('click', () => {
 // Help Dialog
 document.getElementById('btn-help').addEventListener('click', () => helpDialog.showModal());
 document.getElementById('btn-close-help').addEventListener('click', () => helpDialog.close());
+
+// Community Gallery (MySQL API)
+const simTitleBtn = document.getElementById('btn-sim-title');
+const simVoteBtn = document.getElementById('btn-sim-vote');
+const dbBadge = document.getElementById('db-status-badge');
+const communityGrid = document.getElementById('community-grid');
+const communityFeedback = document.getElementById('community-feedback');
+const communitySearch = document.getElementById('community-search');
+const communitySort = document.getElementById('community-sort');
+
+function updateActiveSimFooter() {
+  if (!state.activeCommunitySave) {
+    simTitleBtn.textContent = '[untitled simulation]';
+    simVoteBtn.textContent = '▲ Vote';
+    simVoteBtn.disabled = true;
+    return;
+  }
+  simTitleBtn.textContent = state.activeCommunitySave.title;
+  simVoteBtn.textContent = `▲ ${state.activeCommunitySave.votes ?? 0}`;
+  simVoteBtn.disabled = false;
+}
+
+async function fetchCommunitySaves() {
+  communityFeedback.textContent = 'Loading community creations...';
+  try {
+    const healthRes = await fetch('/api/health');
+    const health = await healthRes.json();
+    dbBadge.textContent = health.ok ? 'MySQL Connected' : 'DB Offline';
+
+    const params = new URLSearchParams({
+      sort: communitySort.value || 'top',
+      q: communitySearch.value.trim(),
+    });
+    const res = await fetch(`/api/saves?${params.toString()}`);
+    const payload = await res.json();
+
+    if (!res.ok || !payload.ok) {
+      communityFeedback.textContent = payload.error || 'Database unavailable (local stamps still work).';
+      communityGrid.innerHTML = '';
+      return;
+    }
+
+    communityFeedback.textContent = payload.saves.length
+      ? `${payload.saves.length} community simulation${payload.saves.length === 1 ? '' : 's'} found`
+      : 'No community saves yet — be the first to publish your canvas!';
+
+    renderCommunityGrid(payload.saves);
+  } catch {
+    dbBadge.textContent = 'Static / Offline';
+    communityFeedback.textContent = 'Community server API is offline. Start Node server with MySQL to browse & publish.';
+    communityGrid.innerHTML = '';
+  }
+}
+
+function renderCommunityGrid(saves) {
+  communityGrid.innerHTML = '';
+  for (const item of saves) {
+    const card = document.createElement('article');
+    card.className = 'community-card';
+
+    const thumb = document.createElement('img');
+    thumb.className = 'community-thumb';
+    thumb.alt = item.title;
+    if (item.thumbnail) thumb.src = item.thumbnail;
+    card.appendChild(thumb);
+
+    const titleEl = document.createElement('strong');
+    titleEl.textContent = item.title;
+    card.appendChild(titleEl);
+
+    const meta = document.createElement('div');
+    meta.className = 'community-meta';
+    meta.innerHTML = `<span>by ${escapeText(item.author)}</span><span>${Number(item.particle_count || 0).toLocaleString()} pts</span>`;
+    card.appendChild(meta);
+
+    if (item.tags) {
+      const tagRow = document.createElement('div');
+      tagRow.className = 'community-meta';
+      tagRow.textContent = `#${item.tags}`;
+      card.appendChild(tagRow);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'stamp-card-actions';
+
+    const loadBtn = document.createElement('button');
+    loadBtn.type = 'button';
+    loadBtn.className = 'mini-btn';
+    loadBtn.textContent = 'Load Scene';
+    loadBtn.addEventListener('click', () => loadCommunitySave(item.id));
+
+    const voteBtn = document.createElement('button');
+    voteBtn.type = 'button';
+    voteBtn.className = 'mini-btn vote-btn';
+    voteBtn.textContent = `▲ ${item.votes ?? 0}`;
+    voteBtn.addEventListener('click', async () => {
+      const votes = await upvoteCommunitySave(item.id);
+      if (votes !== null) voteBtn.textContent = `▲ ${votes}`;
+    });
+
+    actions.appendChild(loadBtn);
+    actions.appendChild(voteBtn);
+    card.appendChild(actions);
+    communityGrid.appendChild(card);
+  }
+}
+
+function escapeText(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+async function loadCommunitySave(id) {
+  try {
+    const res = await fetch(`/api/saves/${id}`);
+    const payload = await res.json();
+    if (!res.ok || !payload.ok || !payload.save?.data) {
+      communityFeedback.textContent = payload.error || 'Could not load simulation.';
+      return;
+    }
+    sim.pushUndo();
+    if (payload.save.width && payload.save.height && (payload.save.width !== sim.width || payload.save.height !== sim.height)) {
+      sim.resize(payload.save.width, payload.save.height);
+    }
+    sim.importRegion(payload.save.data, 0, 0, { clear: true });
+    sim.recountParticles();
+    state.activeCommunitySave = { id: payload.save.id, title: payload.save.title, votes: payload.save.votes };
+    updateActiveSimFooter();
+    communityDialog.close();
+  } catch {
+    communityFeedback.textContent = 'Network error loading simulation.';
+  }
+}
+
+async function upvoteCommunitySave(id) {
+  try {
+    const res = await fetch(`/api/saves/${id}/vote`, { method: 'POST' });
+    const payload = await res.json();
+    if (!res.ok || !payload.ok) return null;
+    if (state.activeCommunitySave && state.activeCommunitySave.id === id) {
+      state.activeCommunitySave.votes = payload.votes;
+      updateActiveSimFooter();
+    }
+    return payload.votes;
+  } catch {
+    return null;
+  }
+}
+
+document.getElementById('btn-publish-sim').addEventListener('click', async () => {
+  const titleInput = document.getElementById('pub-title');
+  const authorInput = document.getElementById('pub-author');
+  const tagsInput = document.getElementById('pub-tags');
+  const title = titleInput.value.trim();
+  if (!title) {
+    communityFeedback.textContent = 'Enter a title before publishing.';
+    titleInput.focus();
+    return;
+  }
+
+  communityFeedback.textContent = 'Publishing to MySQL...';
+  try {
+    const data = sim.exportRegion(0, 0, sim.width, sim.height);
+    const thumbnail = simCanvas.toDataURL('image/png');
+    const res = await fetch('/api/saves', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title,
+        author: authorInput.value.trim() || 'Anonymous',
+        tags: tagsInput.value.trim(),
+        thumbnail,
+        data,
+      }),
+    });
+    const payload = await res.json();
+    if (!res.ok || !payload.ok) {
+      communityFeedback.textContent = payload.error || 'Publish failed.';
+      return;
+    }
+    state.activeCommunitySave = { id: payload.id, title, votes: 0 };
+    updateActiveSimFooter();
+    titleInput.value = '';
+    tagsInput.value = '';
+    await fetchCommunitySaves();
+    communityFeedback.textContent = `Published "${title}" (#${payload.id}) to MySQL!`;
+  } catch {
+    communityFeedback.textContent = 'Could not reach server API to publish.';
+  }
+});
+
+function openCommunityModal() {
+  communityDialog.showModal();
+  fetchCommunitySaves();
+}
+
+document.getElementById('btn-community').addEventListener('click', openCommunityModal);
+simTitleBtn.addEventListener('click', openCommunityModal);
+simVoteBtn.addEventListener('click', () => {
+  if (state.activeCommunitySave) upvoteCommunitySave(state.activeCommunitySave.id);
+});
+document.getElementById('btn-close-community').addEventListener('click', () => communityDialog.close());
+document.getElementById('btn-refresh-community').addEventListener('click', fetchCommunitySaves);
+communitySort.addEventListener('change', fetchCommunitySaves);
+communitySearch.addEventListener('input', fetchCommunitySaves);
 
 // Element search
 searchInput.addEventListener('input', () => {

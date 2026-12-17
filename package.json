@@ -1,18 +1,23 @@
 {
   "name": "powdergame",
-  "version": "1.0.0",
-  "description": "Definitive browser falling-sand and physics sandbox inspired by The Powder Toy and Sandspiel, ready for Hostinger deployment.",
-  "type": "module",
+  "version": "1.1.0",
+  "description": "Definitive browser falling-sand and physics sandbox inspired by The Powder Toy and Sandspiel, with Node.js + MySQL community gallery for Hostinger.",
+  "main": "server.js",
   "scripts": {
+    "start": "node server.js",
     "test": "node --test tests/*.test.mjs",
-    "check": "node --check src/main.js src/elements.js src/simulation.js src/renderer.js src/tools.js src/presets.js src/settings.js src/audio.js src/ui.js"
+    "check": "node --check server.js db.js src/main.js src/elements.js src/simulation.js src/renderer.js src/tools.js src/presets.js src/settings.js src/audio.js src/ui.js"
+  },
+  "dependencies": {
+    "mysql2": "^3.11.0"
   },
   "keywords": [
     "powder-toy",
     "sandspiel",
     "cellular-automata",
     "physics-sandbox",
-    "html5-canvas"
+    "html5-canvas",
+    "mysql"
   ],
   "license": "MIT"
 }

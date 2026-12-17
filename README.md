@@ -1,6 +1,6 @@
 # PowderForge
 
-A browser-based falling-sand, thermodynamics, fluid pressure, electricity, and cellular automata physics sandbox inspired by **The Powder Toy** and **Sandspiel**. Built with zero-dependency ES Modules so it deploys directly to **Hostinger** static hosting or Git integration with no build step.
+A browser-based falling-sand, thermodynamics, fluid pressure, electricity, and cellular automata physics sandbox inspired by **The Powder Toy** and **Sandspiel**, powered by **Node.js + MySQL** for community scene sharing and voting on **Hostinger**.
 
 ## Features
 
@@ -19,28 +19,25 @@ A browser-based falling-sand, thermodynamics, fluid pressure, electricity, and c
   - **Thermodynamics & Phase Changes** (freezing, boiling, melting sand to glass, cooling lava to stone, flashpoints)
   - **Electricity & Logic** (Battery, P/N Silicon diodes, toggleable Switches, Instant Wire, Joule heating)
   - **Dedicated Settings Page**: Physics, Gravity Modes (Down / Up / Zero-G / Radial), Grid Resolution, Edge Modes, Display Themes (*Powder Toy Dark*, *Sandspiel Light*, *Midnight Neon*), 10 View Modes (`0`–`9`), Controls, and Web Audio Sound Effects.
+- **Community Gallery & Voting (MySQL via `db.js` + `server.js`)**:
+  - Publish scenes with PNG thumbnails, titles, author names, and tags directly into Hostinger's MySQL database (`simulations` table auto-created on startup).
+  - Browse top-voted or newest community creations, search by title/author/tag, upvote (`▲ Vote`), and load any scene onto the canvas.
 - **Browser-Safe Keyboard Shortcuts**: All hotkeys avoid `Ctrl+W/T/R/S/F/P/L/N` and `F1–F12` browser conflicts.
 
-## Deploying to Hostinger
+## Deploying to Hostinger (Node.js + MySQL)
 
-Because PowderForge uses standard HTML, CSS, and native ES Modules with `.htaccess` configured at the repository root, no build step is required:
-
-1. **Option A — Hostinger Git Auto-Deploy (Recommended)**:
-   - Push this repository to GitHub (`main` branch).
-   - In **Hostinger hPanel → Websites → Manage → Git**, connect `https://github.com/thirstyboiscool-coder/powdergame` (`main` branch) with install path `/` (inside `public_html`).
-   - Hostinger deploys `index.html`, `.htaccess`, `styles/`, `src/`, `favicon.svg`, `site.webmanifest`, `robots.txt`, and `404.html` directly.
-2. **Option B — File Manager / FTP**:
-   - Upload all root files (`index.html`, `.htaccess`, `404.html`, `favicon.svg`, `robots.txt`, `site.webmanifest`, `styles/`, `src/`) into `public_html/`.
+1. Push this repository to GitHub (`main` branch).
+2. In Hostinger **Node.js Web App** settings:
+   - Connect `https://github.com/thirstyboiscool-coder/powdergame` (`main` branch).
+   - Ensure `DATABASE_URL` is configured in Hostinger environment variables (Hostinger injects this automatically when you attach the MySQL database).
+   - Hostinger runs `npm install` (installing `mysql2`) and starts the app with `npm start` (`node server.js`).
+3. On startup, `db.js` connects to MySQL using `process.env.DATABASE_URL` and `server.js` automatically creates the `simulations` table if it does not exist yet.
 
 ## Local Development & Testing
 
 ```bash
-node --test tests/*.test.mjs
+npm install
+npm test
 npm run check
-```
-
-To preview locally, serve the root directory over HTTP (ES Modules require HTTP, not `file://`):
-
-```bash
-npx serve .
+npm start
 ```

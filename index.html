@@ -83,7 +83,8 @@
         <div class="btn-cluster">
           <button type="button" id="btn-zoom-loupe" class="tool-btn" title="Toggle Zoom Magnifier Loupe (Z)" aria-pressed="false">🔍</button>
           <button type="button" id="btn-highlight" class="tool-btn" title="Highlight Selected Element (K)" aria-pressed="false">✦</button>
-          <button type="button" id="btn-stamps" class="tool-btn" title="Stamps, Save &amp; Export">Stamps</button>
+          <button type="button" id="btn-community" class="tool-btn" title="Browse &amp; Publish Community Saves (MySQL)">🌐 Community</button>
+          <button type="button" id="btn-stamps" class="tool-btn" title="Local Stamps, JSON &amp; PNG">Stamps</button>
           <button type="button" id="btn-info" class="tool-btn" title="Element Encyclopedia &amp; Reactions">Info</button>
           <button type="button" id="btn-help" class="tool-btn" title="Keyboard Shortcuts &amp; Guide (?)">?</button>
           <button type="button" id="btn-theme" class="tool-btn" title="Toggle Light / Dark Theme">◐</button>
@@ -163,6 +164,8 @@
 
       <div class="sim-footer-bar">
         <div class="sim-footer-left">
+          <button type="button" id="btn-sim-title" class="mini-btn" title="Active simulation — click to open Community Gallery">[untitled simulation]</button>
+          <button type="button" id="btn-sim-vote" class="mini-btn vote-btn" title="Upvote active community simulation" disabled>▲ Vote</button>
           <span class="gravity-pill" id="gravity-pill" title="Active gravity mode">Gravity: Earth Down</span>
           <span class="speed-pill" id="speed-pill" title="Simulation speed multiplier">Speed: 1x</span>
           <button type="button" id="btn-export-png" class="mini-btn" title="Download PNG Screenshot">📷 PNG</button>
@@ -520,6 +523,35 @@
         </div>
       </div>
       <div class="stamps-list" id="stamps-list"></div>
+    </div>
+  </dialog>
+
+  <!-- COMMUNITY GALLERY (MySQL) MODAL -->
+  <dialog id="community-dialog" class="modal-dialog community-dialog" closedby="any" aria-labelledby="community-title">
+    <div class="dialog-shell">
+      <header class="dialog-header">
+        <div>
+          <h1 id="community-title">Community Gallery</h1>
+          <p class="dialog-subtitle">Browse, upvote, and publish creations stored in MySQL <span id="db-status-badge" class="badge">Checking DB...</span></p>
+        </div>
+        <button type="button" id="btn-close-community" class="close-btn" autofocus aria-label="Close community gallery">✕</button>
+      </header>
+      <div class="community-publish">
+        <input type="text" id="pub-title" placeholder="Simulation title..." maxlength="80" aria-label="Simulation title">
+        <input type="text" id="pub-author" placeholder="Author name" maxlength="40" aria-label="Author name">
+        <input type="text" id="pub-tags" placeholder="Tags (e.g. volcano, logic)" maxlength="120" aria-label="Tags">
+        <button type="button" id="btn-publish-sim" class="tool-btn primary">Publish Current Canvas</button>
+      </div>
+      <div class="community-toolbar">
+        <input type="search" id="community-search" placeholder="Search community saves by title, author, or tag..." aria-label="Search community saves">
+        <select id="community-sort" aria-label="Sort community saves">
+          <option value="top">Top Voted</option>
+          <option value="new">Newest</option>
+        </select>
+        <button type="button" id="btn-refresh-community" class="tool-btn">Refresh</button>
+      </div>
+      <p id="community-feedback" class="community-feedback" aria-live="polite"></p>
+      <div class="community-grid" id="community-grid"></div>
     </div>
   </dialog>
 

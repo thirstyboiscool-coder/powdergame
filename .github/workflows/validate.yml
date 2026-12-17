@@ -16,15 +16,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Install dependencies
+        run: npm install
       - name: Verify Hostinger deployment files
         run: |
           test -f index.html
-          test -f .htaccess
+          test -f server.js
+          test -f db.js
+          test -f package.json
           test -f 404.html
           test -f favicon.svg
-          test -f robots.txt
-          test -f site.webmanifest
-      - name: Syntax check all ES modules
+      - name: Syntax check Node and ES modules
         run: npm run check
-      - name: Run simulation and element tests
+      - name: Run simulation, element, and server tests
         run: npm test

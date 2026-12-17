@@ -1012,6 +1012,74 @@ dialog.modal-dialog[open] {
   gap: 0.35rem;
 }
 
+/* Community Gallery Modal */
+.community-publish,
+.community-toolbar {
+  padding: 0.75rem 1.25rem;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.community-publish input {
+  flex: 1 1 150px;
+}
+
+.community-toolbar input {
+  flex: 1 1 220px;
+}
+
+.community-feedback {
+  margin: 0;
+  padding: 0.35rem 1.25rem 0;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  min-height: 1.2em;
+}
+
+.community-grid {
+  padding: 0.85rem 1.25rem 1.25rem;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 0.75rem;
+}
+
+.community-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.65rem;
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.community-thumb {
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: contain;
+  image-rendering: pixelated;
+  background: #0b0d13;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+
+.community-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.vote-btn:not(:disabled):hover {
+  border-color: var(--success);
+  color: var(--success);
+}
+
 /* Help Modal */
 .help-content {
   padding: 1rem 1.25rem;
