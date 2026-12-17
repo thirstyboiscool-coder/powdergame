@@ -1,0 +1,15 @@
+{
+  "name": "PowderForge — Falling Sand & Physics Sandbox",
+  "short_name": "PowderForge",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0e1017",
+  "theme_color": "#ff7b29",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

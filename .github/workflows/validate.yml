@@ -1,0 +1,30 @@
+name: Validate PowderForge
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify Hostinger deployment files
+        run: |
+          test -f index.html
+          test -f .htaccess
+          test -f 404.html
+          test -f favicon.svg
+          test -f robots.txt
+          test -f site.webmanifest
+      - name: Syntax check all ES modules
+        run: npm run check
+      - name: Run simulation and element tests
+        run: npm test
