@@ -405,6 +405,13 @@ input[type="text"] {
   border-color: var(--accent);
 }
 
+#qt-rad.active {
+  color: #06210a;
+  background: #4eff6b;
+  border-color: #9cffab;
+  box-shadow: 0 0 8px rgba(78, 255, 107, 0.55);
+}
+
 .stamp-bar {
   position: absolute;
   bottom: 12px;

@@ -112,6 +112,7 @@ function updateThemeAndHud() {
   const qtD = document.getElementById('qt-d');
   const qtN = document.getElementById('qt-n');
   const qtA = document.getElementById('qt-a');
+  const qtRad = document.getElementById('qt-rad');
   const qtM = document.getElementById('qt-m');
 
   qtP.classList.toggle('active', settings.pressureEnabled);
@@ -129,8 +130,12 @@ function updateThemeAndHud() {
   qtA.classList.toggle('active', settings.airEnabled);
   qtA.setAttribute('aria-pressed', String(settings.airEnabled));
 
+  qtRad.classList.toggle('active', Boolean(settings.showRadiation));
+  qtRad.setAttribute('aria-pressed', String(Boolean(settings.showRadiation)));
+
   qtM.classList.toggle('active', settings.soundEnabled);
   qtM.setAttribute('aria-pressed', String(settings.soundEnabled));
+  document.getElementById('hud-rad').hidden = !(settings.showRadiation || settings.viewMode === 9);
 
   document.getElementById('gravity-pill').textContent = `Gravity: ${GRAVITY_MODES[settings.gravityMode]?.label || settings.gravityMode}`;
   document.getElementById('speed-pill').textContent = `Speed: ${settings.simSpeed}x`;
@@ -351,6 +356,12 @@ document.getElementById('qt-n').addEventListener('click', () => {
 });
 document.getElementById('qt-a').addEventListener('click', () => {
   settings.airEnabled = !settings.airEnabled;
+  saveSettings(settings);
+  updateThemeAndHud();
+  settingsApi.populateValues();
+});
+document.getElementById('qt-rad').addEventListener('click', () => {
+  settings.showRadiation = !settings.showRadiation;
   saveSettings(settings);
   updateThemeAndHud();
   settingsApi.populateValues();
@@ -941,6 +952,7 @@ window.addEventListener('keydown', (e) => {
   if (k === 'd') { document.getElementById('qt-d').click(); return; }
   if (k === 'n') { document.getElementById('qt-n').click(); return; }
   if (k === 'a') { document.getElementById('qt-a').click(); return; }
+  if (k === 'i') { document.getElementById('qt-rad').click(); return; }
   if (k === 'm') { document.getElementById('qt-m').click(); return; }
   if (k === 'h') {
     settings.showHud = !settings.showHud;
@@ -995,6 +1007,13 @@ function updateHud() {
   document.getElementById('hud-hover').textContent = t === EL.EMPT ? 'Empty' : `${el.code} (${el.name})`;
   document.getElementById('hud-temp').textContent = formatTemp(sim.temp[i], settings.tempUnit);
   document.getElementById('hud-press').textContent = `P:${air.pressure.toFixed(2)}`;
+  const hudRad = document.getElementById('hud-rad');
+  if (settings.showRadiation || settings.viewMode === 9) {
+    hudRad.hidden = false;
+    hudRad.textContent = `Rad:${sim.getRadAt(cx, cy).toFixed(1)} (${sim.radCount})`;
+  } else {
+    hudRad.hidden = true;
+  }
   document.getElementById('hud-parts').textContent = `Parts:${sim.particleCount.toLocaleString()}`;
 }
 

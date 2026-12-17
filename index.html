@@ -107,6 +107,7 @@
             <span id="hud-hover" class="hud-chip">Empty</span>
             <span id="hud-temp" class="hud-chip">22°C</span>
             <span id="hud-press" class="hud-chip">P: 0.00</span>
+            <span id="hud-rad" class="hud-chip" hidden>Rad:0.0</span>
             <span id="hud-parts" class="hud-chip">Parts: 0</span>
           </div>
 
@@ -117,6 +118,7 @@
             <button type="button" id="qt-d" class="qt-btn" title="Debug Air Velocity Vectors (D)" aria-pressed="false">D</button>
             <button type="button" id="qt-n" class="qt-btn active" title="Thermodynamics / Heat Simulation (N)" aria-pressed="true">N</button>
             <button type="button" id="qt-a" class="qt-btn active" title="Air &amp; Wind Field Simulation (A)" aria-pressed="true">A</button>
+            <button type="button" id="qt-rad" class="qt-btn" title="View Radiation Rays &amp; Field (I)" aria-pressed="false">☢</button>
             <button type="button" id="qt-m" class="qt-btn" title="Toggle Sound Effects (M)" aria-pressed="false">♪</button>
           </div>
 
@@ -305,6 +307,14 @@
               </div>
               <input type="range" id="set-bio-rate" min="0.2" max="2.5" step="0.1">
             </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <label for="set-rad-enabled">Radiation Rays &amp; Criticality</label>
+                <p>Simulates bouncing radiation particles, Vibranium reflection/charge, and Plutonium criticality flashes.</p>
+              </div>
+              <input type="checkbox" id="set-rad-enabled" switch>
+            </div>
           </section>
 
           <!-- Tab 2: Display & Theme -->
@@ -368,6 +378,14 @@
                 <p>Enhances luminescent glow in Glow view mode.</p>
               </div>
               <input type="checkbox" id="set-glow-enabled" switch>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <label for="set-show-rad">Show Radiation Rays &amp; Field (☢)</label>
+                <p>Reveals normally invisible ionizing rays, Vibranium charge waves, and radiation field intensity.</p>
+              </div>
+              <input type="checkbox" id="set-show-rad" switch>
             </div>
 
             <div class="setting-row">
@@ -487,7 +505,7 @@
       <header class="dialog-header">
         <div>
           <h1 id="info-title">Element Encyclopedia</h1>
-          <p class="dialog-subtitle">Explore all 68 elements, physical properties, and cross-reactions</p>
+          <p class="dialog-subtitle">Explore all 88 elements, physical properties, and cross-reactions</p>
         </div>
         <button type="button" id="btn-close-info" class="close-btn" autofocus aria-label="Close encyclopedia">✕</button>
       </header>
@@ -576,6 +594,7 @@
             <li><kbd>P</kbd><span>Toggle Pressure simulation</span></li>
             <li><kbd>N</kbd><span>Toggle Heat / Thermodynamics</span></li>
             <li><kbd>A</kbd><span>Toggle Air / Wind simulation</span></li>
+            <li><kbd>I</kbd><span>Toggle Radiation overlay (☢)</span></li>
             <li><kbd>D</kbd><span>Toggle Debug velocity vectors</span></li>
             <li><kbd>H</kbd><span>Toggle live HUD readout</span></li>
             <li><kbd>M</kbd><span>Mute / Unmute sound effects</span></li>

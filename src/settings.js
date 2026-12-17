@@ -35,6 +35,8 @@ export const DEFAULT_SETTINGS = {
   heatEnabled: true,
   ambientTemp: 22,
   heatSpeed: 1.0,
+  radiationEnabled: true,
+  showRadiation: false,
   explosionPower: 1.0,
   bioGrowthRate: 1.0,
 

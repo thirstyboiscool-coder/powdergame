@@ -1,25 +1,25 @@
-import { EL, ELEMENTS } from './elements.js';
+import { EL, ELEMENTS, STATE } from './elements.js';
 
 export const VIEW_MODES = [
-  { id: 0, name: 'Fancy', short: 'FNC', desc: 'Shaded textures, fire glow, flower colors, and thermal tint' },
+  { id: 0, name: 'Fancy', short: 'FNC', desc: 'Billowy clouds, fire glow, Cherenkov shimmer, and thermal tint' },
   { id: 1, name: 'Crisp', short: 'CRP', desc: 'Clean flat pixel colors with subtle grain' },
   { id: 2, name: 'Thermal', short: 'THM', desc: 'Infrared temperature map (-200°C to 2500°C)' },
   { id: 3, name: 'Pressure', short: 'PRS', desc: 'Air pressure overlay (blue vacuum / red compression)' },
   { id: 4, name: 'Velocity', short: 'VEL', desc: 'Airflow speed and direction field' },
-  { id: 5, name: 'Glow', short: 'GLW', desc: 'Luminescent bloom on fire, plasma, sparks, and radiation' },
-  { id: 6, name: 'Life / Age', short: 'LIF', desc: 'Visualizes particle lifetime, velocity, and stored state' },
+  { id: 5, name: 'Glow', short: 'GLW', desc: 'Luminescent bloom on fire, plasma, vibranium, and radiation' },
+  { id: 6, name: 'Life / Age', short: 'LIF', desc: 'Visualizes particle charge, criticality, and velocity' },
   { id: 7, name: 'No-Noise', short: 'FLT', desc: 'Pure solid element colors for crisp circuit inspection' },
   { id: 8, name: 'Electric', short: 'ELC', desc: 'Highlights conductors, silicon diodes, switches, and sparks' },
-  { id: 9, name: 'Nuclear', short: 'NUC', desc: 'Highlights radioactive isotopes, neutrons, photons, and plasma' },
+  { id: 9, name: 'Nuclear', short: 'NUC', desc: 'Highlights isotopes, Vibranium, neutrons, and active radiation field' },
 ];
 
 const FLOWER_PALETTE = [
-  [62, 201, 92],   // Leaf green
-  [255, 92, 138],  // Rose pink
-  [255, 214, 70],  // Sun yellow
-  [180, 122, 255], // Lavender
-  [92, 225, 255],  // Sky petal
-  [255, 145, 77],  // Marigold
+  [62, 201, 92],
+  [255, 92, 138],
+  [255, 214, 70],
+  [180, 122, 255],
+  [92, 225, 255],
+  [255, 145, 77],
 ];
 
 const FIREWORK_PALETTE = [
@@ -32,16 +32,21 @@ const FIREWORK_PALETTE = [
   [255, 255, 255],
 ];
 
+// Precomputed 256-entry sine LUT for zero-overhead water/bubble/highlight shimmer
+const SIN_LUT = new Float32Array(256);
+for (let i = 0; i < 256; i++) {
+  SIN_LUT[i] = Math.sin((i / 256) * Math.PI * 2);
+}
+
 function clamp255(v) {
   return v < 0 ? 0 : v > 255 ? 255 : v | 0;
 }
 
 function pack(r, g, b, a = 255) {
-  return ((a & 255) << 24) | ((clamp255(b)) << 16) | ((clamp255(g)) << 8) | clamp255(r);
+  return ((a & 255) << 24) | (clamp255(b) << 16) | (clamp255(g) << 8) | clamp255(r);
 }
 
 function tempToColor(temp) {
-  // Map -200°C..2500°C into a vivid thermal gradient
   const t = Math.max(0, Math.min(1, (temp + 180) / 1800));
   let r = 0, g = 0, b = 0;
   if (t < 0.2) {
@@ -74,6 +79,8 @@ export class Renderer {
     this.ctx = canvas.getContext('2d', { alpha: false });
     this.overlayCanvas = overlayCanvas;
     this.octx = overlayCanvas ? overlayCanvas.getContext('2d') : null;
+    this.glowCanvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
+    this.gctx = this.glowCanvas ? this.glowCanvas.getContext('2d') : null;
     this.imageData = null;
     this.buf32 = null;
     this.width = 0;
@@ -88,12 +95,16 @@ export class Renderer {
     this.canvas.height = h;
     this.imageData = this.ctx.createImageData(w, h);
     this.buf32 = new Uint32Array(this.imageData.data.buffer);
+    if (this.glowCanvas) {
+      this.glowCanvas.width = Math.max(1, w >> 2);
+      this.glowCanvas.height = Math.max(1, h >> 2);
+    }
   }
 
   getBgRgb(theme) {
-    if (theme === 'light') return [244, 234, 230]; // Sandspiel warm paper
+    if (theme === 'light') return [244, 234, 230];
     if (theme === 'midnight') return [5, 7, 14];
-    return [11, 13, 19]; // Powder Toy dark void
+    return [11, 13, 19];
   }
 
   render(sim, settings, highlightElemId = -1) {
@@ -104,29 +115,34 @@ export class Renderer {
     const mode = settings.viewMode ?? 0;
     const useNoise = settings.particleNoise !== false && mode !== 7;
     const useGlow = settings.glowEnabled !== false && (mode === 0 || mode === 5);
+    const cloudBlend = mode === 0 || mode === 5;
+    const showRad = Boolean(settings.showRadiation) || mode === 9;
     const [bgR, bgG, bgB] = this.getBgRgb(settings.theme);
     const bgPacked = pack(bgR, bgG, bgB);
     const tick = sim.tickCount;
+    const type = sim.type;
+    const radField = sim.radField;
+    const aw = sim.aw;
+    const flash = sim.blueFlash || 0;
 
     for (let y = 0; y < h; y++) {
       const row = y * w;
-      const ay = y >> 2;
+      const ayRow = (y >> 2) * aw;
       for (let x = 0; x < w; x++) {
         const i = row + x;
-        const t = sim.type[i];
+        const t = type[i];
+        const ai = ayRow + (x >> 2);
 
-        // Background rendering for empty cells
         if (t === EL.EMPT) {
           if (mode === 2) {
             buf[i] = tempToColor(sim.temp[i]);
           } else if (mode === 3) {
-            const p = sim.airPress[ay * sim.aw + (x >> 2)];
+            const p = sim.airPress[ai];
             const intensity = Math.min(220, Math.abs(p) * 28);
             buf[i] = p >= 0
               ? pack(bgR + intensity, bgG + intensity * 0.25, bgB + intensity * 0.15)
               : pack(bgR + intensity * 0.15, bgG + intensity * 0.55, bgB + intensity);
           } else if (mode === 4) {
-            const ai = ay * sim.aw + (x >> 2);
             const avx = sim.airVx[ai];
             const avy = sim.airVy[ai];
             buf[i] = pack(
@@ -134,6 +150,14 @@ export class Renderer {
               bgG + Math.min(200, Math.abs(avy) * 22),
               bgB + Math.min(200, (Math.abs(avx) + Math.abs(avy)) * 12)
             );
+          } else if (showRad) {
+            const rv = radField[ai];
+            if (rv > 0.08) {
+              const gBoost = Math.min(210, rv * 18);
+              buf[i] = pack(bgR + gBoost * 0.15, bgG + gBoost, bgB + gBoost * 0.45);
+            } else {
+              buf[i] = bgPacked;
+            }
           } else {
             buf[i] = bgPacked;
           }
@@ -145,7 +169,6 @@ export class Renderer {
         let g = el.g;
         let b = el.b;
 
-        // Special view modes override base color
         if (mode === 2) {
           buf[i] = tempToColor(sim.temp[i]);
           continue;
@@ -164,18 +187,32 @@ export class Renderer {
             b = (b * 0.22) | 0;
           }
         } else if (mode === 9) {
-          if (t === EL.URAN || t === EL.PLUT || t === EL.NEUT || t === EL.PHOT || t === EL.PLSM) {
+          if (el.category === 'nuclear' || t === EL.PLSM) {
             r = clamp255(r * 1.25);
             g = clamp255(g * 1.25);
             b = clamp255(b * 1.25);
           } else {
-            r = (r * 0.25) | 0;
-            g = (g * 0.25) | 0;
-            b = (b * 0.25) | 0;
+            r = (r * 0.28) | 0;
+            g = (g * 0.28) | 0;
+            b = (b * 0.28) | 0;
           }
         } else {
-          // Standard / Fancy / Glow / Pressure / Velocity element styling
-          if (t === EL.PLNT && sim.ctype[i] > 0) {
+          if (t === EL.VIBR) {
+            const charge = Math.min(1, Math.max(0, sim.life[i] / 500));
+            const pulse = SIN_LUT[(tick * 7 + x + y) & 255] * 22 * charge;
+            r = 143 + charge * 112 + pulse;
+            g = 71 + charge * 155 + pulse * 0.5;
+            b = 255;
+          } else if (t === EL.PLUT) {
+            const crit = Math.min(1, Math.max(0, sim.life[i] / 46));
+            r = 56 + crit * 140;
+            g = 232 + crit * 23;
+            b = 100 + crit * 155;
+          } else if (t === EL.GLAS || t === EL.BGLA) {
+            if (sim.ctype[i] > 0) {
+              r = 118; g = 242; b = 128; // Irradiated green Uranium glass
+            }
+          } else if (t === EL.PLNT && sim.ctype[i] > 0) {
             const fp = FLOWER_PALETTE[sim.ctype[i] % FLOWER_PALETTE.length];
             r = fp[0]; g = fp[1]; b = fp[2];
           } else if (t === EL.FIRE) {
@@ -207,16 +244,24 @@ export class Renderer {
               g = ((g + ce.g) * 0.55) | 0;
               b = ((b + ce.b) * 0.55) | 0;
             }
-          } else if (t === EL.WATR || t === EL.SLTW) {
-            const shimmer = Math.sin((x * 0.25) + (y * 0.15) + tick * 0.12) * 10;
+          } else if (t === EL.WATR || t === EL.SLTW || t === EL.HWTR) {
+            const shimmer = SIN_LUT[((x * 10) + (y * 6) + (tick * 5)) & 255] * 10;
             r += shimmer * 0.3;
             g += shimmer * 0.6;
             b += shimmer;
+            // Cherenkov blue glow in irradiated Water / Heavy Water
+            const rv = radField[ai];
+            if (rv > 1.8) {
+              const ch = Math.min(1, (rv - 1.8) * 0.14);
+              r += ch * 40;
+              g += ch * 140;
+              b += ch * 255;
+            }
           } else if (t === EL.BUBB) {
-            const irid = ((x + y + tick) % 60) / 60;
-            r = 190 + Math.sin(irid * 6.28) * 60;
-            g = 190 + Math.sin(irid * 6.28 + 2.1) * 60;
-            b = 220 + Math.sin(irid * 6.28 + 4.2) * 35;
+            const lutIdx = ((x + y + tick) * 4) & 255;
+            r = 190 + SIN_LUT[lutIdx] * 60;
+            g = 190 + SIN_LUT[(lutIdx + 85) & 255] * 60;
+            b = 220 + SIN_LUT[(lutIdx + 170) & 255] * 35;
           } else if (t === EL.PHOT && sim.ctype[i] > 0) {
             const fp = FIREWORK_PALETTE[sim.ctype[i] % FIREWORK_PALETTE.length];
             r = fp[0]; g = fp[1]; b = fp[2];
@@ -224,7 +269,19 @@ export class Renderer {
             r = 255; g = 248; b = 120 + (sim.life[i] * 30);
           }
 
-          // Organic particle grain
+          // Billowy volumetric cloud shading for gases in Fancy & Glow modes
+          if (cloudBlend && el.state === STATE.GAS && t !== EL.FIRE && t !== EL.PLSM) {
+            let gn = 0;
+            if (x > 0 && ELEMENTS[type[i - 1]].state === STATE.GAS) gn++;
+            if (x < w - 1 && ELEMENTS[type[i + 1]].state === STATE.GAS) gn++;
+            if (y > 0 && ELEMENTS[type[i - w]].state === STATE.GAS) gn++;
+            if (y < h - 1 && ELEMENTS[type[i + w]].state === STATE.GAS) gn++;
+            const alpha = gn >= 4 ? 0.88 : gn === 3 ? 0.74 : gn === 2 ? 0.56 : gn === 1 ? 0.40 : 0.28;
+            r = bgR + (r - bgR) * alpha + gn * 4;
+            g = bgG + (g - bgG) * alpha + gn * 4;
+            b = bgB + (b - bgB) * alpha + gn * 4;
+          }
+
           if (useNoise && el.noise > 0) {
             const n = ((sim.colorVar[i] - 128) / 128) * el.noise;
             r += n;
@@ -232,7 +289,6 @@ export class Renderer {
             b += n;
           }
 
-          // Subtle red-hot thermal glow on heated solids/powders
           if (mode === 0 && sim.temp[i] > 420 && t !== EL.FIRE && t !== EL.LAVA && t !== EL.PLSM) {
             const hBoost = Math.min(1, (sim.temp[i] - 420) / 1200);
             r += hBoost * 150;
@@ -247,21 +303,34 @@ export class Renderer {
           }
         }
 
-        // Highlight selected element (K shortcut)
         if (highlightElemId > 0) {
           if (t === highlightElemId) {
-            const pulse = 35 + Math.sin(tick * 0.25) * 25;
+            const pulse = 35 + SIN_LUT[(tick * 10) & 255] * 25;
             r += pulse; g += pulse; b += pulse;
           } else {
             r *= 0.28; g *= 0.28; b *= 0.28;
           }
         }
 
-        // Pressure / Velocity overlays on particles too
         if (mode === 3) {
-          const p = sim.airPress[ay * sim.aw + (x >> 2)];
+          const p = sim.airPress[ai];
           if (p > 0.2) r += Math.min(140, p * 20);
           else if (p < -0.2) b += Math.min(140, -p * 20);
+        }
+
+        if (showRad && mode !== 9) {
+          const rv = radField[ai];
+          if (rv > 0.15) {
+            const boost = Math.min(140, rv * 12);
+            g += boost;
+            b += boost * 0.4;
+          }
+        }
+
+        if (flash > 0.02) {
+          r += flash * 55;
+          g += flash * 165;
+          b += flash * 255;
         }
 
         buf[i] = pack(r, g, b);
@@ -270,13 +339,18 @@ export class Renderer {
 
     this.ctx.putImageData(this.imageData, 0, 0);
 
-    // Subtle bloom pass on glow elements in Fancy/Glow mode
-    if (useGlow && mode === 5) {
+    // Fast downsampled additive bloom pass (replaces expensive ctx.filter blur)
+    if (useGlow && mode === 5 && this.glowCanvas && this.gctx) {
+      const gw = this.glowCanvas.width;
+      const gh = this.glowCanvas.height;
+      this.gctx.clearRect(0, 0, gw, gh);
+      this.gctx.imageSmoothingEnabled = true;
+      this.gctx.drawImage(this.canvas, 0, 0, gw, gh);
       this.ctx.save();
       this.ctx.globalCompositeOperation = 'lighter';
-      this.ctx.globalAlpha = 0.16;
-      this.ctx.filter = 'blur(2px)';
-      this.ctx.drawImage(this.canvas, 0, 0);
+      this.ctx.globalAlpha = 0.24;
+      this.ctx.imageSmoothingEnabled = true;
+      this.ctx.drawImage(this.glowCanvas, 0, 0, w, h);
       this.ctx.restore();
     }
   }
@@ -296,7 +370,6 @@ export class Renderer {
     const ctx = this.octx;
     ctx.clearRect(0, 0, oc.width, oc.height);
 
-    // Match object-fit: contain letterboxing inside simCanvas
     const canvasAspect = sim.width / sim.height;
     const ocAspect = oc.width / oc.height;
     let drawW = oc.width;
@@ -315,6 +388,41 @@ export class Renderer {
     const scaleY = drawH / sim.height;
     const toPxX = (gx) => offX + gx * scaleX;
     const toPxY = (gy) => offY + gy * scaleY;
+
+    // Iconic Cherenkov Blue Flash radial burst
+    if (sim.blueFlash > 0.02) {
+      const fx = toPxX(sim.flashX + 0.5);
+      const fy = toPxY(sim.flashY + 0.5);
+      const radPx = (1 - sim.blueFlash) * Math.max(drawW, drawH) * 0.6 + 24 * dpr;
+      const grad = ctx.createRadialGradient(fx, fy, 0, fx, fy, radPx);
+      grad.addColorStop(0, `rgba(215, 245, 255, ${sim.blueFlash * 0.85})`);
+      grad.addColorStop(0.35, `rgba(60, 175, 255, ${sim.blueFlash * 0.55})`);
+      grad.addColorStop(1, 'rgba(20, 90, 255, 0)');
+      ctx.save();
+      ctx.fillStyle = grad;
+      ctx.fillRect(offX, offY, drawW, drawH);
+      ctx.restore();
+    }
+
+    // Live bouncing Radiation Rays overlay (only visible when toggled ON or in Nuclear view mode)
+    const showRad = Boolean(state.settings.showRadiation) || state.settings.viewMode === 9;
+    if (showRad && sim.radCount > 0) {
+      ctx.save();
+      ctx.lineWidth = Math.max(1.2, dpr * 1.1);
+      for (let r = 0; r < sim.radCount; r++) {
+        const rx = toPxX(sim.radX[r]);
+        const ry = toPxY(sim.radY[r]);
+        const alpha = Math.min(0.95, sim.radEnergy[r] * 0.55);
+        ctx.strokeStyle = sim.radEnergy[r] > 1.8
+          ? `rgba(125, 255, 215, ${alpha})`
+          : `rgba(110, 255, 85, ${alpha})`;
+        ctx.beginPath();
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(rx - sim.radVx[r] * scaleX * 1.3, ry - sim.radVy[r] * scaleY * 1.3);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
 
     // Debug velocity grid
     if (state.settings.showDebug) {
@@ -338,7 +446,6 @@ export class Renderer {
       ctx.restore();
     }
 
-    // Active line / rect / select preview
     if (state.shapePreview) {
       const { kind, x0, y0, x1, y1 } = state.shapePreview;
       ctx.save();
@@ -360,7 +467,6 @@ export class Renderer {
       ctx.restore();
     }
 
-    // Stamp paste preview
     if (state.toolMode === 'paste' && state.activeStamp && state.cursor.inside) {
       const stamp = state.activeStamp;
       const rw = (state.stampRotate === 90 || state.stampRotate === 270) ? stamp.height : stamp.width;
@@ -375,7 +481,6 @@ export class Renderer {
       ctx.restore();
     }
 
-    // Brush cursor
     if (state.settings.showCursor && state.cursor.inside && state.toolMode !== 'paste') {
       const cx = toPxX(state.cursor.x + 0.5);
       const cy = toPxY(state.cursor.y + 0.5);
@@ -413,7 +518,6 @@ export class Renderer {
       ctx.restore();
     }
 
-    // Zoom Loupe Magnifier (Z shortcut)
     if (state.zoomLoupe && state.cursor.inside) {
       const loupeSize = 112 * dpr;
       const sampleR = 14;

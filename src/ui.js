@@ -18,6 +18,7 @@ const CAT_ICONS = {
   gases: '🔥',
   solids: '▣',
   explosives: '💥',
+  nuclear: '☢',
   electronics: '⚡',
   life: '🌱',
   walls: '🧱',
@@ -332,6 +333,7 @@ export function bindSettingsDialog(dialog, settings, callbacks) {
     dialog.querySelector('#set-heat-speed').value = String(settings.heatSpeed);
     dialog.querySelector('#set-explosion-power').value = String(settings.explosionPower);
     dialog.querySelector('#set-bio-rate').value = String(settings.bioGrowthRate);
+    dialog.querySelector('#set-rad-enabled').checked = Boolean(settings.radiationEnabled);
 
     dialog.querySelector('#set-theme').value = settings.theme;
     viewSelect.value = String(settings.viewMode);
@@ -339,6 +341,7 @@ export function bindSettingsDialog(dialog, settings, callbacks) {
     dialog.querySelector('#set-temp-unit').value = settings.tempUnit;
     dialog.querySelector('#set-particle-noise').checked = Boolean(settings.particleNoise);
     dialog.querySelector('#set-glow-enabled').checked = Boolean(settings.glowEnabled);
+    dialog.querySelector('#set-show-rad').checked = Boolean(settings.showRadiation);
     dialog.querySelector('#set-show-cursor').checked = Boolean(settings.showCursor);
     dialog.querySelector('#set-show-hud').checked = Boolean(settings.showHud);
     dialog.querySelector('#set-show-debug').checked = Boolean(settings.showDebug);
@@ -394,6 +397,7 @@ export function bindSettingsDialog(dialog, settings, callbacks) {
   bindControl('#set-heat-speed', 'heatSpeed', Number);
   bindControl('#set-explosion-power', 'explosionPower', Number);
   bindControl('#set-bio-rate', 'bioGrowthRate', Number);
+  bindControl('#set-rad-enabled', 'radiationEnabled', Boolean);
 
   bindControl('#set-theme', 'theme', String);
   bindControl('#set-view-mode', 'viewMode', Number);
@@ -401,6 +405,7 @@ export function bindSettingsDialog(dialog, settings, callbacks) {
   bindControl('#set-temp-unit', 'tempUnit', String);
   bindControl('#set-particle-noise', 'particleNoise', Boolean);
   bindControl('#set-glow-enabled', 'glowEnabled', Boolean);
+  bindControl('#set-show-rad', 'showRadiation', Boolean);
   bindControl('#set-show-cursor', 'showCursor', Boolean);
   bindControl('#set-show-hud', 'showHud', Boolean);
   bindControl('#set-show-debug', 'showDebug', Boolean);

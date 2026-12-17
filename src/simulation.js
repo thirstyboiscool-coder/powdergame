@@ -5,6 +5,8 @@ const DY4 = [-1, 0, 1, 0];
 const DX8 = [-1, 0, 1, -1, 1, -1, 0, 1];
 const DY8 = [-1, -1, -1, 0, 0, 1, 1, 1];
 
+const MAX_RAD_RAYS = 1500;
+
 export class Simulation {
   constructor(width = 320, height = 200, settings = null) {
     this.settings = settings || {
@@ -17,6 +19,8 @@ export class Simulation {
       heatEnabled: true,
       ambientTemp: 22,
       heatSpeed: 1.0,
+      radiationEnabled: true,
+      showRadiation: false,
       explosionPower: 1.0,
       bioGrowthRate: 1.0,
     };
@@ -24,9 +28,34 @@ export class Simulation {
     this.undoStack = [];
     this.redoStack = [];
     this.maxHistory = 20;
-    this.onEvent = null; // Optional callback for sound/FX events: (type, intensity)
+    this.onEvent = null;
+    this.rng = 0x9e3779b9;
+    this._gx = 0;
+    this._gy = 0.25;
+
+    // Iconic Cherenkov blue flash state when criticality occurs
+    this.blueFlash = 0;
+    this.flashX = 0;
+    this.flashY = 0;
 
     this.resize(width, height);
+  }
+
+  rand() {
+    let x = this.rng;
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    this.rng = x >>> 0;
+    return this.rng;
+  }
+
+  randFloat() {
+    return (this.rand() & 0xffffff) * 5.960464477539063e-8;
+  }
+
+  randInt(max) {
+    return (this.randFloat() * max) | 0;
   }
 
   resize(width, height) {
@@ -46,7 +75,11 @@ export class Simulation {
     this.colorVar = new Uint8Array(this.size);
     this.updated = new Uint8Array(this.size);
 
-    // Coarse 4x4 air & pressure grid
+    // Preallocated BFS scratch buffers for instant wire propagation
+    this.bfsQueue = new Int32Array(2600);
+    this.bfsMark = new Uint8Array(this.size);
+
+    // Coarse 4x4 air, pressure & local radiation density field
     this.aw = Math.ceil(width / 4);
     this.ah = Math.ceil(height / 4);
     this.asize = this.aw * this.ah;
@@ -57,8 +90,23 @@ export class Simulation {
     this.airVyNext = new Float32Array(this.asize);
     this.airPressNext = new Float32Array(this.asize);
     this.airBlock = new Uint8Array(this.asize);
+    this.radField = new Float32Array(this.asize);
 
-    this.tempNext = new Float32Array(this.size);
+    // Discrete bouncing radiation ray pool (zero-allocation, invisible unless toggled)
+    this.radCount = 0;
+    this.radX = new Float32Array(MAX_RAD_RAYS);
+    this.radY = new Float32Array(MAX_RAD_RAYS);
+    this.radVx = new Float32Array(MAX_RAD_RAYS);
+    this.radVy = new Float32Array(MAX_RAD_RAYS);
+    this.radEnergy = new Float32Array(MAX_RAD_RAYS);
+    this.radLife = new Int16Array(MAX_RAD_RAYS);
+
+    // Active 8x8 dirty chunk tracking
+    this.cw = Math.ceil(width / 8);
+    this.ch = Math.ceil(height / 8);
+    this.csize = this.cw * this.ch;
+    this.chunkActive = new Uint8Array(this.csize);
+    this.chunkNext = new Uint8Array(this.csize);
 
     this.clear();
   }
@@ -75,7 +123,33 @@ export class Simulation {
     this.airVx.fill(0);
     this.airVy.fill(0);
     this.airPress.fill(0);
+    this.radField.fill(0);
+    this.radCount = 0;
+    this.blueFlash = 0;
+    this.chunkActive.fill(0);
+    this.chunkNext.fill(0);
     this.particleCount = 0;
+  }
+
+  markChunk(x, y) {
+    const cx = x >> 3;
+    const cy = y >> 3;
+    const x0 = cx > 0 ? cx - 1 : 0;
+    const x1 = cx < this.cw - 1 ? cx + 1 : this.cw - 1;
+    const y0 = cy > 0 ? cy - 1 : 0;
+    const y1 = cy < this.ch - 1 ? cy + 1 : this.ch - 1;
+    for (let yy = y0; yy <= y1; yy++) {
+      const row = yy * this.cw;
+      for (let xx = x0; xx <= x1; xx++) {
+        this.chunkNext[row + xx] = 1;
+        this.chunkActive[row + xx] = 1;
+      }
+    }
+  }
+
+  markAllChunks() {
+    this.chunkActive.fill(1);
+    this.chunkNext.fill(1);
   }
 
   inBounds(x, y) {
@@ -129,6 +203,9 @@ export class Simulation {
     this.vx.set(snap.vx);
     this.vy.set(snap.vy);
     this.colorVar.set(snap.colorVar);
+    this.radCount = 0;
+    this.radField.fill(0);
+    this.markAllChunks();
     this.recountParticles();
     return true;
   }
@@ -136,15 +213,13 @@ export class Simulation {
   undo() {
     if (this.undoStack.length === 0) return false;
     this.redoStack.push(this.captureSnapshot());
-    const snap = this.undoStack.pop();
-    return this.restoreSnapshot(snap);
+    return this.restoreSnapshot(this.undoStack.pop());
   }
 
   redo() {
     if (this.redoStack.length === 0) return false;
     this.undoStack.push(this.captureSnapshot());
-    const snap = this.redoStack.pop();
-    return this.restoreSnapshot(snap);
+    return this.restoreSnapshot(this.redoStack.pop());
   }
 
   recountParticles() {
@@ -156,16 +231,59 @@ export class Simulation {
     return count;
   }
 
+  // --- Radiation Ray Emitter & Field ---
+  getRadAt(x, y) {
+    const ax = Math.max(0, Math.min(this.aw - 1, x >> 2));
+    const ay = Math.max(0, Math.min(this.ah - 1, y >> 2));
+    return this.radField[ay * this.aw + ax];
+  }
+
+  spawnRadiationRay(x, y, energy = 1.0, life = 75, vx = null, vy = null) {
+    if (this.settings.radiationEnabled === false) return;
+    if (this.radCount >= MAX_RAD_RAYS) {
+      // Overwrite a random slot when saturated so new bursts always appear
+      const slot = this.randInt(MAX_RAD_RAYS);
+      this.setRay(slot, x, y, energy, life, vx, vy);
+      return;
+    }
+    this.setRay(this.radCount++, x, y, energy, life, vx, vy);
+  }
+
+  setRay(slot, x, y, energy, life, vx, vy) {
+    if (vx === null || vy === null) {
+      const ang = this.randFloat() * Math.PI * 2;
+      const spd = 2.4 + this.randFloat() * 1.1;
+      vx = Math.cos(ang) * spd;
+      vy = Math.sin(ang) * spd;
+    }
+    this.radX[slot] = x + 0.5;
+    this.radY[slot] = y + 0.5;
+    this.radVx[slot] = vx;
+    this.radVy[slot] = vy;
+    this.radEnergy[slot] = energy;
+    this.radLife[slot] = life;
+  }
+
+  emitRadiationBurst(cx, cy, count = 24, energy = 2.0, life = 90) {
+    for (let k = 0; k < count; k++) {
+      const ang = (k / count) * Math.PI * 2 + (this.randFloat() - 0.5) * 0.15;
+      const spd = 2.6 + this.randFloat() * 1.2;
+      this.spawnRadiationRay(cx, cy, energy, life, Math.cos(ang) * spd, Math.sin(ang) * spd);
+    }
+  }
+
   // --- Cell manipulation ---
   setCell(x, y, elemId, opts = {}) {
-    x = Math.floor(x);
-    y = Math.floor(y);
+    x = x | 0;
+    y = y | 0;
     if (this.settings.edgeMode === 'wrap') x = this.wrapX(x);
-    if (!this.inBounds(x, y)) return false;
+    if (x < 0 || x >= this.width || y < 0 || y >= this.height) return false;
 
-    const i = this.idx(x, y);
+    const i = y * this.width + x;
     const el = ELEMENTS[elemId];
     if (!el || el.state === STATE.TOOL) return false;
+
+    this.markChunk(x, y);
 
     const prev = this.type[i];
     if (elemId === EL.EMPT) {
@@ -179,7 +297,6 @@ export class Simulation {
       return true;
     }
 
-    // Painting SPRK onto an existing conductor converts it into active spark
     if (elemId === EL.SPRK) {
       const targetEl = ELEMENTS[prev];
       if (targetEl && targetEl.electric && prev !== EL.SPRK && prev !== EL.BTRY) {
@@ -206,48 +323,44 @@ export class Simulation {
     this.ctype[i] = opts.ctype !== undefined ? opts.ctype : 0;
     this.vx[i] = opts.vx !== undefined ? opts.vx : 0;
     this.vy[i] = opts.vy !== undefined ? opts.vy : 0;
-    this.colorVar[i] = (Math.random() * 255) | 0;
+    this.colorVar[i] = this.rand() & 255;
 
     if (opts.life !== undefined) {
       this.life[i] = opts.life;
     } else if (elemId === EL.FIRE) {
-      this.life[i] = 28 + ((Math.random() * 34) | 0);
+      this.life[i] = 28 + this.randInt(34);
     } else if (elemId === EL.SMKE) {
-      this.life[i] = 85 + ((Math.random() * 80) | 0);
+      this.life[i] = 95 + this.randInt(85);
     } else if (elemId === EL.PLSM) {
-      this.life[i] = 20 + ((Math.random() * 25) | 0);
+      this.life[i] = 20 + this.randInt(25);
     } else if (elemId === EL.BUBB) {
-      this.life[i] = 180 + ((Math.random() * 220) | 0);
+      this.life[i] = 180 + this.randInt(220);
     } else if (elemId === EL.FWRK) {
-      this.life[i] = 28 + ((Math.random() * 24) | 0);
-      this.ctype[i] = 1 + ((Math.random() * 6) | 0); // Vibrant color index
-      this.vy[i] = -2.8 - Math.random() * 1.4;
-      this.vx[i] = (Math.random() - 0.5) * 0.9;
+      this.life[i] = 28 + this.randInt(24);
+      this.ctype[i] = 1 + this.randInt(6);
+      this.vy[i] = -2.8 - this.randFloat() * 1.4;
+      this.vx[i] = (this.randFloat() - 0.5) * 0.9;
     } else if (elemId === EL.RCKT) {
       this.life[i] = 120;
       this.vy[i] = -1.6;
-      this.vx[i] = (Math.random() - 0.5) * 0.3;
+      this.vx[i] = (this.randFloat() - 0.5) * 0.3;
     } else if (elemId === EL.NEUT) {
-      const ang = Math.random() * Math.PI * 2;
-      const spd = 2.2 + Math.random() * 1.4;
+      const ang = this.randFloat() * Math.PI * 2;
+      const spd = 2.2 + this.randFloat() * 1.4;
       this.vx[i] = Math.cos(ang) * spd;
       this.vy[i] = Math.sin(ang) * spd;
-      this.life[i] = 140 + ((Math.random() * 120) | 0);
+      this.life[i] = 140 + this.randInt(120);
     } else if (elemId === EL.PHOT) {
-      const ang = Math.random() * Math.PI * 2;
+      const ang = this.randFloat() * Math.PI * 2;
       this.vx[i] = Math.cos(ang) * 3.0;
       this.vy[i] = Math.sin(ang) * 3.0;
       this.life[i] = 160;
     } else if (elemId === EL.THDR) {
       this.life[i] = 45;
-      this.vx[i] = (Math.random() - 0.5) * 1.2;
+      this.vx[i] = (this.randFloat() - 0.5) * 1.2;
       this.vy[i] = 2.8;
-    } else if (elemId === EL.SWCH) {
-      this.life[i] = 0; // Off by default until PSCN sparks it
     } else if (elemId === EL.BTRY) {
       this.life[i] = 1;
-    } else if (elemId === EL.SPNG) {
-      this.life[i] = 0; // Absorbed moisture
     } else if (elemId === EL.VIRS) {
       this.life[i] = 360;
     } else {
@@ -343,7 +456,7 @@ export class Simulation {
           if (d > airR) continue;
           const f = (1 - d / (airR + 1)) * pScale;
           const ai = ay * this.aw + ax;
-          this.airPress[ai] = Math.min(40, this.airPress[ai] + 12 * f);
+          this.airPress[ai] = Math.min(45, this.airPress[ai] + 12 * f);
           this.airVx[ai] += (dx / d) * 8 * f;
           this.airVy[ai] += (dy / d) * 8 * f;
         }
@@ -360,15 +473,22 @@ export class Simulation {
         const d = Math.hypot(dx, dy);
         if (d > r) continue;
 
-        const i = this.idx(x, y);
+        this.markChunk(x, y);
+        const i = y * this.width + x;
         const t = this.type[i];
         const el = ELEMENTS[t];
-        if (el.blastResist) continue;
 
         const falloff = 1 - d / (r + 0.5);
         this.temp[i] = Math.min(9000, this.temp[i] + heat * falloff);
 
-        // Chain reactions
+        // Vibranium absorbs shock & heat from blasts
+        if (t === EL.VIBR) {
+          this.life[i] = Math.min(1000, this.life[i] + ((150 * pScale * falloff) | 0));
+          continue;
+        }
+
+        if (el.blastResist) continue;
+
         if (t === EL.NITR || t === EL.GUNP || t === EL.C4 || t === EL.BOMB) {
           this.type[i] = EL.FIRE;
           this.life[i] = 25;
@@ -379,77 +499,402 @@ export class Simulation {
 
         if (d < r * 0.65) {
           if (t === EL.METL || t === EL.IRON || t === EL.COPP) {
-            if (Math.random() < 0.45 * falloff) {
+            if (this.randFloat() < 0.45 * falloff) {
               this.type[i] = EL.BRMT;
               this.vx[i] = (dx / (d || 1)) * 3.5;
               this.vy[i] = (dy / (d || 1)) * 3.5 - 1;
             }
             continue;
           }
-          if (t !== EL.EMPT) {
-            this.particleCount--;
-          }
-          if (Math.random() < fireChance * falloff) {
-            this.type[i] = Math.random() < 0.25 ? EL.PLSM : EL.FIRE;
-            this.life[i] = 18 + ((Math.random() * 24) | 0);
+          if (t !== EL.EMPT) this.particleCount--;
+          if (this.randFloat() < fireChance * falloff) {
+            this.type[i] = this.randFloat() < 0.25 ? EL.PLSM : EL.FIRE;
+            this.life[i] = 18 + this.randInt(24);
             this.particleCount++;
           } else {
-            this.type[i] = Math.random() < 0.3 ? EL.SMKE : EL.EMPT;
+            this.type[i] = this.randFloat() < 0.3 ? EL.SMKE : EL.EMPT;
             if (this.type[i] === EL.SMKE) {
-              this.life[i] = 60 + ((Math.random() * 40) | 0);
+              this.life[i] = 60 + this.randInt(40);
               this.particleCount++;
             }
           }
           this.vx[i] = (dx / (d || 1)) * 3.2 * falloff;
           this.vy[i] = (dy / (d || 1)) * 3.2 * falloff;
         } else if (t !== EL.EMPT && el.state !== STATE.SOLID) {
-          this.vx[i] += (dx / (d || 1)) * 2.8 * falloff;
-          this.vy[i] += (dy / (d || 1)) * 2.8 * falloff - 0.5;
+          this.vx[i] += (dx / (d || 1)) * 3.2 * falloff;
+          this.vy[i] += (dy / (d || 1)) * 3.2 * falloff - 0.5;
         }
       }
     }
   }
 
-  // --- Gravity vector at (x, y) ---
-  getGravity(x, y) {
+  // --- Iconic Blue Flash Criticality Event ---
+  triggerCriticality(cx, cy) {
+    const ci = cy * this.width + cx;
+    this.type[ci] = EL.PLSM;
+    this.life[ci] = 40;
+    this.temp[ci] = 6500;
+
+    // Iconic Cherenkov Blue Flash!
+    this.blueFlash = 1.0;
+    this.flashX = cx;
+    this.flashY = cy;
+
+    // Devastating pressure, thermal blast, lethal radiation rays & neutrons
+    this.explode(cx, cy, 16, 2.2, 3800, 0.55);
+    this.emitRadiationBurst(cx, cy, 36, 3.2, 110);
+
+    for (let k = 0; k < 10; k++) {
+      const ang = (k / 10) * Math.PI * 2;
+      const nx = this.resolveX(Math.round(cx + Math.cos(ang) * 2));
+      const ny = Math.round(cy + Math.sin(ang) * 2);
+      if (this.inBounds(nx, ny) && (this.type[ny * this.width + nx] === EL.EMPT || ELEMENTS[this.type[ny * this.width + nx]].state === STATE.GAS)) {
+        this.setCell(nx, ny, EL.NEUT, { vx: Math.cos(ang) * 3.4, vy: Math.sin(ang) * 3.4 });
+      }
+    }
+
+    // Supercharge any surrounding Vibranium casing
+    for (let dy = -10; dy <= 10; dy++) {
+      const ny = cy + dy;
+      if (ny < 0 || ny >= this.height) continue;
+      for (let dx = -10; dx <= 10; dx++) {
+        const nx = this.resolveX(cx + dx);
+        if (!this.inBounds(nx, ny)) continue;
+        const ni = ny * this.width + nx;
+        if (this.type[ni] === EL.VIBR) {
+          this.life[ni] = Math.min(1000, this.life[ni] + 340);
+        }
+      }
+    }
+  }
+
+  // --- Giant Multi-Stage Vibranium Bomb Detonation ---
+  detonateVibranium(cx, cy) {
+    const ci = cy * this.width + cx;
+    this.type[ci] = EL.PLSM;
+    this.life[ci] = 40;
+    this.temp[ci] = 6000;
+    this.ctype[ci] = 1 + this.randInt(6);
+
+    // Blue criticality flash + massive blast hurling packed payloads outward
+    this.blueFlash = Math.max(this.blueFlash, 0.95);
+    this.flashX = cx;
+    this.flashY = cy;
+
+    this.explode(cx, cy, 24, 2.8, 4800, 0.72);
+    this.emitRadiationBurst(cx, cy, 42, 3.0, 110);
+
+    const rays = 20;
+    for (let k = 0; k < rays; k++) {
+      const ang = (k / rays) * Math.PI * 2 + (this.randFloat() - 0.5) * 0.18;
+      const cos = Math.cos(ang);
+      const sin = Math.sin(ang);
+      const rx = this.resolveX(Math.round(cx + cos * 3));
+      const ry = Math.round(cy + sin * 3);
+      if (!this.inBounds(rx, ry)) continue;
+      const ri = ry * this.width + rx;
+      if (this.type[ri] === EL.EMPT || ELEMENTS[this.type[ri]].state === STATE.GAS) {
+        const elem = k % 3 === 0 ? EL.NEUT : k % 3 === 1 ? EL.PHOT : EL.FIRE;
+        this.setCell(rx, ry, elem, {
+          vx: cos * 3.8,
+          vy: sin * 3.8,
+          life: 44 + this.randInt(30),
+          ctype: 1 + (k % 6),
+        });
+      }
+    }
+
+    // Cascade neighboring Vibranium cells
+    for (let dy = -6; dy <= 6; dy++) {
+      const ny = cy + dy;
+      if (ny < 0 || ny >= this.height) continue;
+      for (let dx = -6; dx <= 6; dx++) {
+        const nx = this.resolveX(cx + dx);
+        if (!this.inBounds(nx, ny)) continue;
+        const ni = ny * this.width + nx;
+        if (this.type[ni] === EL.VIBR) {
+          this.life[ni] = Math.min(1000, this.life[ni] + 420);
+        }
+      }
+    }
+  }
+
+  // --- Step Discrete Bouncing Radiation Rays ---
+  stepRadiationRays() {
+    if (this.blueFlash > 0) {
+      this.blueFlash = Math.max(0, this.blueFlash - 0.065);
+    }
+
+    // Fast decay on the 4x4 radiation density readout grid
+    for (let ai = 0; ai < this.asize; ai++) {
+      const v = this.radField[ai];
+      if (v > 0) this.radField[ai] = v < 0.05 ? 0 : v * 0.86;
+    }
+
+    if (this.settings.radiationEnabled === false) {
+      this.radCount = 0;
+      return;
+    }
+
+    const w = this.width;
+    const h = this.height;
+    const wrapEdge = this.settings.edgeMode === 'wrap';
+    let write = 0;
+
+    for (let r = 0; r < this.radCount; r++) {
+      let x = this.radX[r];
+      let y = this.radY[r];
+      let vx = this.radVx[r];
+      let vy = this.radVy[r];
+      let energy = this.radEnergy[r];
+      let life = this.radLife[r] - 1;
+
+      if (life <= 0 || energy <= 0.1) continue;
+
+      const subSteps = Math.max(1, Math.min(6, Math.ceil(Math.max(Math.abs(vx), Math.abs(vy)))));
+      const invSub = 1 / subSteps;
+      const dx = vx * invSub;
+      const dy = vy * invSub;
+      let curX = x | 0;
+      let curY = y | 0;
+      let bounced = false;
+      let terminated = false;
+
+      for (let s = 0; s < subSteps; s++) {
+        const nextXF = x + dx;
+        const nextYF = y + dy;
+        let nx = nextXF | 0;
+        let ny = nextYF | 0;
+
+        if (wrapEdge) nx = this.wrapX(nx);
+        if (nx < 0 || nx >= w || ny < 0 || ny >= h) {
+          terminated = true; // Escapes open world
+          break;
+        }
+
+        if (nx === curX && ny === curY && s > 0) {
+          x = nextXF;
+          y = nextYF;
+          continue;
+        }
+
+        // Deposit energy into 4x4 radiation readout grid
+        const ai = (ny >> 2) * this.aw + (nx >> 2);
+        this.radField[ai] = Math.min(60, this.radField[ai] + energy * 0.45 * invSub);
+
+        const ni = ny * w + nx;
+        const nt = this.type[ni];
+
+        if (nt !== EL.EMPT) {
+          this.markChunk(nx, ny);
+
+          // 1. VIBRANIUM: Nearly perfect bounce + absorbs vibrational charge!
+          if (nt === EL.VIBR) {
+            this.life[ni] = Math.min(1000, this.life[ni] + ((22 * energy) | 0));
+            const prevX = Math.max(0, Math.min(w - 1, curX));
+            const prevY = Math.max(0, Math.min(h - 1, curY));
+            const hitX = this.type[prevY * w + nx] !== EL.EMPT;
+            const hitY = this.type[ny * w + prevX] !== EL.EMPT;
+            if (hitX && !hitY) vx = -vx;
+            else if (hitY && !hitX) vy = -vy;
+            else {
+              vx = -vx;
+              vy = -vy;
+            }
+            energy *= 0.96; // Almost lossless bounce inside Vibranium!
+            life -= 1;
+            bounced = true;
+            break;
+          }
+
+          // 2. Reflectors (DMND, GOLD, WALL, METL, IRON, COPP): bounce or attenuate
+          if (nt === EL.DMND || nt === EL.GOLD || nt === EL.WALL || nt === EL.METL || nt === EL.IRON || nt === EL.COPP) {
+            const bounceChance = nt === EL.DMND ? 0.88 : nt === EL.GOLD ? 0.82 : nt === EL.WALL ? 0.65 : 0.55;
+            if (this.randFloat() < bounceChance) {
+              const prevX = Math.max(0, Math.min(w - 1, curX));
+              const prevY = Math.max(0, Math.min(h - 1, curY));
+              const hitX = this.type[prevY * w + nx] !== EL.EMPT;
+              const hitY = this.type[ny * w + prevX] !== EL.EMPT;
+              if (hitX && !hitY) vx = -vx;
+              else if (hitY && !hitX) vy = -vy;
+              else { vx = -vx; vy = -vy; }
+              energy *= 0.82;
+              bounced = true;
+              break;
+            } else {
+              this.temp[ni] += energy * 2.5;
+              energy *= 0.35;
+              if (energy <= 0.15) {
+                terminated = true;
+                break;
+              }
+            }
+          } else if (nt === EL.PLUT) {
+            // 3. Fissile / Fusion interactions (Criticality!)
+            this.temp[ni] += energy * 4.5;
+            this.life[ni] = Math.min(200, this.life[ni] + ((7 * energy) | 0));
+            if (this.life[ni] >= 46) {
+              this.triggerCriticality(nx, ny);
+              terminated = true;
+              break;
+            }
+            if (this.randFloat() < 0.18) {
+              this.spawnRadiationRay(nx, ny, energy * 0.9, 65);
+            }
+            energy *= 0.78;
+          } else if (nt === EL.URAN) {
+            this.temp[ni] += energy * 3.0;
+            this.life[ni] = Math.min(200, this.life[ni] + ((3 * energy) | 0));
+            if (this.life[ni] >= 45 && this.randFloat() < 0.12) {
+              this.type[ni] = EL.PLUT; // Breeds U -> Pu!
+              this.life[ni] = 10;
+            }
+            energy *= 0.75;
+          } else if (nt === EL.DEUT) {
+            this.temp[ni] += energy * 5.5;
+            this.life[ni] = Math.min(200, this.life[ni] + ((6 * energy) | 0));
+            if (this.life[ni] >= 36 && this.temp[ni] > 110) {
+              this.blueFlash = Math.max(this.blueFlash, 0.85);
+              this.flashX = nx;
+              this.flashY = ny;
+              this.explode(nx, ny, 13, 1.85, 4500, 0.6);
+              this.emitRadiationBurst(nx, ny, 24, 2.5, 90);
+              terminated = true;
+              break;
+            }
+            energy *= 0.84;
+          } else if (nt === EL.WATR || nt === EL.HWTR || nt === EL.SLTW) {
+            this.temp[ni] += energy * 1.4;
+            if (this.randFloat() < 0.025 && ny > 0 && this.type[(ny - 1) * w + nx] === EL.EMPT) {
+              this.setCell(nx, ny - 1, this.randFloat() < 0.66 ? EL.H2 : EL.O2);
+            }
+            energy *= nt === EL.HWTR ? 0.72 : 0.8;
+          } else if (nt === EL.GLAS || nt === EL.BGLA) {
+            this.ctype[ni] = 1; // Irradiated green Uranium glass
+            energy *= 0.88;
+          } else if (nt === EL.SEED || nt === EL.PLNT) {
+            if (this.randFloat() < 0.08) {
+              if (nt === EL.SEED) {
+                this.type[ni] = this.randFloat() < 0.5 ? EL.FUNG : EL.PLNT;
+                this.life[ni] = 18;
+                this.ctype[ni] = 1 + this.randInt(5);
+              } else {
+                this.ctype[ni] = 1 + this.randInt(5);
+                if (energy > 1.8 && this.randFloat() < 0.25) this.type[ni] = EL.VIRS;
+              }
+            }
+            energy *= 0.86;
+          } else if (nt === EL.MITE) {
+            if (this.randFloat() < 0.1) {
+              this.type[ni] = EL.VIRS;
+              this.life[ni] = 280;
+            }
+            energy *= 0.88;
+          } else if (nt === EL.VIRS && energy > 1.5 && this.randFloat() < 0.25) {
+            this.type[ni] = EL.EMPT;
+            this.particleCount--;
+          } else if ((nt === EL.WIRE || nt === EL.PSCN || nt === EL.NSCN) && energy > 1.2 && this.randFloat() < 0.08) {
+            this.ctype[ni] = nt;
+            this.type[ni] = EL.SPRK;
+            this.life[ni] = 4;
+            energy *= 0.7;
+          } else {
+            // Penetrates stone/sand/wood/gas while attenuating by radShield
+            const shield = ELEMENTS[nt].radShield ?? 0.2;
+            this.temp[ni] += energy * 0.9;
+            energy *= (1 - shield * 0.45);
+          }
+        }
+
+        if (energy <= 0.1) {
+          terminated = true;
+          break;
+        }
+        x = wrapEdge ? ((nextXF % w) + w) % w : nextXF;
+        y = nextYF;
+        curX = nx;
+        curY = ny;
+      }
+
+      if (terminated || energy <= 0.1) continue;
+
+      this.radX[write] = x;
+      this.radY[write] = y;
+      this.radVx[write] = vx;
+      this.radVy[write] = vy;
+      this.radEnergy[write] = bounced ? energy : energy * 0.992;
+      this.radLife[write] = life;
+      write++;
+    }
+
+    this.radCount = write;
+  }
+
+  // --- Gravity vector (zero allocation) ---
+  computeGravity(x, y) {
     const s = this.settings.gravityStrength ?? 1.0;
     const mode = this.settings.gravityMode || 'down';
-    if (mode === 'zero' || s === 0) return [0, 0];
-    if (mode === 'down') return [0, 0.25 * s];
-    if (mode === 'up') return [0, -0.25 * s];
+    if (mode === 'zero' || s === 0) {
+      this._gx = 0;
+      this._gy = 0;
+      return;
+    }
+    if (mode === 'down') {
+      this._gx = 0;
+      this._gy = 0.25 * s;
+      return;
+    }
+    if (mode === 'up') {
+      this._gx = 0;
+      this._gy = -0.25 * s;
+      return;
+    }
     const dx = x - this.width * 0.5;
     const dy = y - this.height * 0.5;
     const d = Math.hypot(dx, dy) || 1;
-    if (mode === 'radial_in') return [(-dx / d) * 0.28 * s, (-dy / d) * 0.28 * s];
-    return [(dx / d) * 0.28 * s, (dy / d) * 0.28 * s];
+    const f = (0.28 * s) / d;
+    if (mode === 'radial_in') {
+      this._gx = -dx * f;
+      this._gy = -dy * f;
+    } else {
+      this._gx = dx * f;
+      this._gy = dy * f;
+    }
   }
 
-  // --- Update Coarse Air & Pressure Grid ---
+  getGravity(x, y) {
+    this.computeGravity(x, y);
+    return [this._gx, this._gy];
+  }
+
+  // --- Coarse Air & Pressure Grid ---
   updateAir() {
     if (!this.settings.airEnabled && !this.settings.pressureEnabled) return;
 
     const aw = this.aw;
     const ah = this.ah;
     const drag = this.settings.airDrag ?? 0.985;
+    const pressOn = this.settings.pressureEnabled;
 
-    // Build wall block map (sampled sparsely for speed)
     this.airBlock.fill(0);
     for (let ay = 0; ay < ah; ay++) {
       const py = Math.min(this.height - 1, ay * 4 + 1);
+      const py1 = Math.min(this.height - 1, py + 1);
       for (let ax = 0; ax < aw; ax++) {
         const px = Math.min(this.width - 1, ax * 4 + 1);
+        const px1 = Math.min(this.width - 1, px + 1);
         const t1 = this.type[py * this.width + px];
-        const t2 = this.type[Math.min(this.height - 1, py + 1) * this.width + Math.min(this.width - 1, px + 1)];
+        const t2 = this.type[py1 * this.width + px1];
         if (ELEMENTS[t1].blocksAir && ELEMENTS[t2].blocksAir) {
           this.airBlock[ay * aw + ax] = 1;
         }
       }
     }
 
-    // Diffuse & advect pressure + velocity
     for (let ay = 0; ay < ah; ay++) {
+      const row = ay * aw;
       for (let ax = 0; ax < aw; ax++) {
-        const ai = ay * aw + ax;
+        const ai = row + ax;
         if (this.airBlock[ai]) {
           this.airVxNext[ai] = 0;
           this.airVyNext[ai] = 0;
@@ -462,16 +907,13 @@ export class Simulation {
         const u = ay > 0 && !this.airBlock[ai - aw] ? ai - aw : ai;
         const d = ay < ah - 1 && !this.airBlock[ai + aw] ? ai + aw : ai;
 
-        let p = (this.airPress[l] + this.airPress[r] + this.airPress[u] + this.airPress[d] + this.airPress[ai] * 2) / 6;
-        const dpx = (this.airPress[l] - this.airPress[r]) * 0.25;
-        const dpy = (this.airPress[u] - this.airPress[d]) * 0.25;
+        let p = (this.airPress[l] + this.airPress[r] + this.airPress[u] + this.airPress[d] + this.airPress[ai] * 2) * 0.1666667;
+        let vx = (this.airVx[l] + this.airVx[r] + this.airVx[u] + this.airVx[d] + this.airVx[ai] * 4) * 0.125;
+        let vy = (this.airVy[l] + this.airVy[r] + this.airVy[u] + this.airVy[d] + this.airVy[ai] * 4) * 0.125;
 
-        let vx = (this.airVx[l] + this.airVx[r] + this.airVx[u] + this.airVx[d] + this.airVx[ai] * 4) / 8;
-        let vy = (this.airVy[l] + this.airVy[r] + this.airVy[u] + this.airVy[d] + this.airVy[ai] * 4) / 8;
-
-        if (this.settings.pressureEnabled) {
-          vx += dpx;
-          vy += dpy;
+        if (pressOn) {
+          vx += (this.airPress[l] - this.airPress[r]) * 0.25;
+          vy += (this.airPress[u] - this.airPress[d]) * 0.25;
           p -= (this.airVx[r] - this.airVx[l] + this.airVy[d] - this.airVy[u]) * 0.14;
         } else {
           p = 0;
@@ -497,21 +939,24 @@ export class Simulation {
     const amb = this.settings.ambientTemp ?? 22;
     const rate = Math.min(0.45, 0.22 * (this.settings.heatSpeed ?? 1.0));
     const wrap = this.settings.edgeMode === 'wrap';
-
-    // Run a fast checkerboard half-pass each tick so full diffusion stays < 0.8ms
     const parity = this.tickCount & 1;
 
     for (let y = 0; y < h; y++) {
       const rowOffset = y * w;
+      const cyOffset = (y >> 3) * this.cw;
       for (let x = (y + parity) & 1; x < w; x += 2) {
         const i = rowOffset + x;
         const t = this.type[i];
         const el = ELEMENTS[t];
-
-        if (el.conductivity === 0) continue;
+        const cSelf = el.conductivity;
+        if (cSelf === 0) continue;
 
         let curT = this.temp[i];
         if (t === EL.EMPT) {
+          if (!this.chunkActive[cyOffset + (x >> 3)] && Math.abs(curT - amb) < 0.5) {
+            this.temp[i] = amb;
+            continue;
+          }
           curT += (amb - curT) * 0.015;
         } else if (t === EL.HEAT) {
           curT += (480 - curT) * 0.15;
@@ -521,39 +966,42 @@ export class Simulation {
           curT += (-110 - curT) * 0.08;
         } else if (t === EL.LN2) {
           curT += (-196 - curT) * 0.04;
+        } else if (t === EL.DRYC) {
+          curT += (-90 - curT) * 0.04;
+        } else if (t === EL.LO2) {
+          curT += (-190 - curT) * 0.04;
         }
 
-        // Exchange with 4 cardinal neighbors
         let delta = 0;
-        const cSelf = el.conductivity;
-
         if (y > 0) {
           const ni = i - w;
           const nc = ELEMENTS[this.type[ni]].conductivity;
-          if (nc > 0) delta += (this.temp[ni] - curT) * Math.min(cSelf, nc);
+          if (nc > 0) delta += (this.temp[ni] - curT) * (cSelf < nc ? cSelf : nc);
         }
         if (y < h - 1) {
           const ni = i + w;
           const nc = ELEMENTS[this.type[ni]].conductivity;
-          if (nc > 0) delta += (this.temp[ni] - curT) * Math.min(cSelf, nc);
+          if (nc > 0) delta += (this.temp[ni] - curT) * (cSelf < nc ? cSelf : nc);
         }
         const lx = x > 0 ? x - 1 : wrap ? w - 1 : -1;
         if (lx >= 0) {
           const ni = rowOffset + lx;
           const nc = ELEMENTS[this.type[ni]].conductivity;
-          if (nc > 0) delta += (this.temp[ni] - curT) * Math.min(cSelf, nc);
+          if (nc > 0) delta += (this.temp[ni] - curT) * (cSelf < nc ? cSelf : nc);
         }
         const rx = x < w - 1 ? x + 1 : wrap ? 0 : -1;
         if (rx >= 0) {
           const ni = rowOffset + rx;
           const nc = ELEMENTS[this.type[ni]].conductivity;
-          if (nc > 0) delta += (this.temp[ni] - curT) * Math.min(cSelf, nc);
+          if (nc > 0) delta += (this.temp[ni] - curT) * (cSelf < nc ? cSelf : nc);
         }
 
         const nextT = Math.max(-273, Math.min(9500, curT + delta * rate));
+        if (Math.abs(nextT - this.temp[i]) > 0.35) {
+          this.markChunk(x, y);
+        }
         this.temp[i] = nextT;
 
-        // Thermal updraft into air grid
         if (this.settings.airEnabled && nextT > 260 && t !== EL.EMPT) {
           const ai = (y >> 2) * this.aw + (x >> 2);
           this.airVy[ai] = Math.max(-18, this.airVy[ai] - Math.min(0.25, (nextT - 260) * 0.00012));
@@ -564,12 +1012,14 @@ export class Simulation {
 
   // --- Instant Wire (INST) Flood Propagation ---
   sparkInstantWire(startX, startY) {
-    const queue = [this.idx(startX, startY)];
-    const visited = new Set(queue);
+    const startIdx = startY * this.width + startX;
+    let qLen = 0;
     let head = 0;
+    this.bfsQueue[qLen++] = startIdx;
+    this.bfsMark[startIdx] = 1;
 
-    while (head < queue.length && visited.size < 2500) {
-      const ci = queue[head++];
+    while (head < qLen && qLen < 2500) {
+      const ci = this.bfsQueue[head++];
       const cx = ci % this.width;
       const cy = (ci / this.width) | 0;
 
@@ -577,27 +1027,33 @@ export class Simulation {
         let nx = cx + DX4[d];
         const ny = cy + DY4[d];
         if (this.settings.edgeMode === 'wrap') nx = this.wrapX(nx);
-        if (!this.inBounds(nx, ny)) continue;
-        const ni = this.idx(nx, ny);
-        if (visited.has(ni)) continue;
+        if (nx < 0 || nx >= this.width || ny < 0 || ny >= this.height) continue;
+        const ni = ny * this.width + nx;
+        if (this.bfsMark[ni]) continue;
         const nt = this.type[ni];
 
         if (nt === EL.INST) {
-          visited.add(ni);
-          queue.push(ni);
+          this.bfsMark[ni] = 1;
+          this.bfsQueue[qLen++] = ni;
         } else if (
           nt === EL.WIRE || nt === EL.METL || nt === EL.IRON ||
           nt === EL.COPP || nt === EL.GOLD || nt === EL.PSCN ||
-          nt === EL.NSCN || (nt === EL.SWCH && this.life[ni] >= 10)
+          nt === EL.NSCN || nt === EL.VIBR || (nt === EL.SWCH && this.life[ni] >= 10)
         ) {
           this.ctype[ni] = nt;
           this.type[ni] = EL.SPRK;
           this.life[ni] = 4;
           this.updated[ni] = 1;
-        } else if (nt === EL.C4 || nt === EL.NITR || nt === EL.GUNP || nt === EL.BOMB) {
+          this.markChunk(nx, ny);
+        } else if (nt === EL.C4 || nt === EL.NITR || nt === EL.GUNP || nt === EL.BOMB || nt === EL.THRM) {
           this.temp[ni] = 600;
+          this.markChunk(nx, ny);
         }
       }
+    }
+
+    for (let k = 0; k < qLen; k++) {
+      this.bfsMark[this.bfsQueue[k]] = 0;
     }
   }
 
@@ -606,15 +1062,14 @@ export class Simulation {
     const t = this.type[i];
     const temp = this.temp[i];
 
-    // Pressure shattering
     if (this.settings.pressureEnabled) {
       const ai = (y >> 2) * this.aw + (x >> 2);
       const press = Math.abs(this.airPress[ai]);
       if (t === EL.BGLA && press > 3.2) {
         this.type[i] = EL.SAND;
         this.ctype[i] = EL.GLAS;
-        this.vx[i] = (Math.random() - 0.5) * 3;
-        this.vy[i] = (Math.random() - 0.5) * 3;
+        this.vx[i] = (this.randFloat() - 0.5) * 3;
+        this.vy[i] = (this.randFloat() - 0.5) * 3;
         return true;
       }
       if (t === EL.BCLN && press > 4.0) {
@@ -634,115 +1089,95 @@ export class Simulation {
         this.explode(x, y, 11, 1.35, 1600, 0.7);
         return true;
       }
+      if (t === EL.COAL && press > 5.0 && temp > 2200) {
+        this.type[i] = EL.DMND;
+        return true;
+      }
+      if (t === EL.VIBR && press > 1.5) {
+        this.life[i] = Math.min(1000, this.life[i] + ((press * 3) | 0));
+      }
     }
 
-    // Temperature transitions
     if (!this.settings.heatEnabled) return false;
 
     switch (t) {
       case EL.WATR:
-        if (temp < 0) {
-          this.type[i] = EL.ICE;
-          return true;
-        }
-        if (temp > 100) {
-          this.type[i] = EL.STEA;
-          this.life[i] = 0;
-          this.vy[i] = -0.8;
-          return true;
-        }
+        if (temp < 0) { this.type[i] = EL.ICE; return true; }
+        if (temp > 100) { this.type[i] = EL.STEA; this.life[i] = 0; this.vy[i] = -0.8; return true; }
+        break;
+      case EL.HWTR:
+        if (temp < 4) { this.type[i] = EL.ICE; return true; }
+        if (temp > 102) { this.type[i] = EL.STEA; this.life[i] = 0; this.vy[i] = -0.8; return true; }
         break;
       case EL.SLTW:
-        if (temp < -12) {
-          this.type[i] = Math.random() < 0.75 ? EL.ICE : EL.SALT;
-          return true;
-        }
-        if (temp > 106) {
-          this.type[i] = Math.random() < 0.75 ? EL.STEA : EL.SALT;
-          return true;
-        }
+        if (temp < -12) { this.type[i] = this.randFloat() < 0.75 ? EL.ICE : EL.SALT; return true; }
+        if (temp > 106) { this.type[i] = this.randFloat() < 0.75 ? EL.STEA : EL.SALT; return true; }
         break;
       case EL.ICE:
-        if (temp > 1) {
-          this.type[i] = EL.WATR;
-          return true;
-        }
+        if (temp > 1) { this.type[i] = EL.WATR; return true; }
         break;
       case EL.SNOW:
-        if (temp > 0.5) {
-          this.type[i] = EL.WATR;
-          return true;
-        }
+        if (temp > 0.5) { this.type[i] = EL.WATR; return true; }
         break;
       case EL.STEA:
-        if (temp < 92 && Math.random() < 0.08) {
-          this.type[i] = EL.WATR;
-          return true;
-        }
+        if (temp < -2 && this.randFloat() < 0.14) { this.type[i] = EL.SNOW; return true; }
+        if (temp < 92 && this.randFloat() < 0.08) { this.type[i] = EL.WATR; return true; }
+        break;
+      case EL.ACID:
+        if (temp > 115 && this.randFloat() < 0.14) { this.type[i] = EL.ACVG; this.vy[i] = -0.4; return true; }
+        break;
+      case EL.ACVG:
+        if (temp < 85 && this.randFloat() < 0.1) { this.type[i] = EL.ACID; return true; }
+        break;
+      case EL.CO2:
+        if (temp < -78 && this.randFloat() < 0.12) { this.type[i] = EL.DRYC; return true; }
+        break;
+      case EL.DRYC:
+        if (temp > -78 && this.randFloat() < 0.08) { this.type[i] = EL.CO2; return true; }
+        break;
+      case EL.O2:
+        if (temp < -183 && this.randFloat() < 0.15) { this.type[i] = EL.LO2; return true; }
+        break;
+      case EL.LO2:
+        if (temp > -180 && this.randFloat() < 0.12) { this.type[i] = EL.O2; return true; }
+        break;
+      case EL.GAS:
+        if (temp < -160 && this.randFloat() < 0.1) { this.type[i] = EL.OIL; return true; }
+        if (temp > 420) { this.explode(x, y, 5, 0.75, 1300, 0.85); return true; }
         break;
       case EL.LAVA:
-        if (temp < 680) {
-          this.type[i] = Math.random() < 0.15 ? EL.BGLA : EL.STNE;
-          return true;
-        }
+        if (temp < 680) { this.type[i] = this.randFloat() < 0.15 ? EL.BGLA : EL.STNE; return true; }
         break;
       case EL.STNE:
-        if (temp > 1200) {
-          this.type[i] = EL.LAVA;
-          return true;
-        }
+        if (temp > 1200) { this.type[i] = EL.LAVA; return true; }
         break;
       case EL.SAND:
-        if (temp > 1550) {
-          this.type[i] = EL.GLAS;
-          return true;
-        }
+        if (temp > 1550) { this.type[i] = EL.GLAS; return true; }
         break;
       case EL.GLAS:
       case EL.BGLA:
-        if (temp > 1650) {
-          this.type[i] = EL.LAVA;
-          return true;
-        }
+        if (temp > 1650) { this.type[i] = EL.LAVA; return true; }
         break;
       case EL.SALT:
-        if (temp > 801) {
-          this.type[i] = EL.LAVA;
-          return true;
-        }
+        if (temp > 801) { this.type[i] = EL.LAVA; return true; }
         break;
       case EL.METL:
       case EL.IRON:
       case EL.BRMT:
-        if (temp > 1450) {
-          this.type[i] = EL.LAVA;
-          return true;
-        }
+        if (temp > 1450) { this.type[i] = EL.LAVA; return true; }
         break;
       case EL.COPP:
-        if (temp > 1085) {
-          this.type[i] = EL.LAVA;
-          return true;
-        }
+        if (temp > 1085) { this.type[i] = EL.LAVA; return true; }
         break;
       case EL.GOLD:
-        if (temp > 1064) {
-          this.type[i] = EL.LAVA;
-          return true;
-        }
+        if (temp > 1064) { this.type[i] = EL.LAVA; return true; }
         break;
       case EL.MERC:
-        if (temp < -39) {
-          this.type[i] = EL.METL;
-          return true;
-        }
-        if (temp > 357) {
-          this.type[i] = EL.GAS;
-          return true;
-        }
+        if (temp < -39) { this.type[i] = EL.METL; return true; }
+        if (temp > 357) { this.type[i] = EL.GAS; return true; }
         break;
       case EL.LN2:
-        if (temp > -190 && Math.random() < 0.08) {
+        if (temp > -190 && this.randFloat() < 0.08) {
           this.type[i] = EL.STEA;
           this.temp[i] = -80;
           this.life[i] = 45;
@@ -750,39 +1185,33 @@ export class Simulation {
         }
         break;
       case EL.C4:
-        if (temp > 240) {
-          this.explode(x, y, 16, 1.8, 2200, 0.75);
-          return true;
-        }
+        if (temp > 240) { this.explode(x, y, 16, 1.8, 2200, 0.75); return true; }
         break;
       case EL.NITR:
-        if (temp > 160) {
-          this.explode(x, y, 11, 1.4, 1700, 0.7);
-          return true;
-        }
+        if (temp > 160) { this.explode(x, y, 11, 1.4, 1700, 0.7); return true; }
         break;
       case EL.GUNP:
-        if (temp > 270) {
-          this.explode(x, y, 6, 0.9, 1100, 0.8);
-          return true;
-        }
+        if (temp > 270) { this.explode(x, y, 6, 0.9, 1100, 0.8); return true; }
         break;
       case EL.BOMB:
-        if (temp > 260) {
-          this.explode(x, y, 14, 1.6, 1800, 0.65);
+        if (temp > 260) { this.explode(x, y, 14, 1.6, 1800, 0.65); return true; }
+        break;
+      case EL.THRM:
+        if (temp > 280) {
+          this.type[i] = EL.LAVA;
+          this.temp[i] = 2850;
+          if (y > 0 && this.type[(y - 1) * this.width + x] === EL.EMPT) {
+            this.setCell(x, y - 1, EL.FIRE, { temp: 2600, life: 45 });
+          }
           return true;
         }
         break;
-      case EL.GAS:
       case EL.H2:
-        if (temp > 420) {
-          this.explode(x, y, t === EL.H2 ? 8 : 5, t === EL.H2 ? 1.15 : 0.75, 1300, 0.85);
-          return true;
-        }
+        if (temp > 420) { this.explode(x, y, 8, 1.15, 1300, 0.85); return true; }
         break;
       case EL.OIL:
       case EL.DUST:
-        if (temp > 260 && Math.random() < 0.35) {
+        if (temp > 260 && this.randFloat() < 0.35) {
           this.type[i] = EL.FIRE;
           this.life[i] = 55;
           this.temp[i] = 950;
@@ -793,7 +1222,7 @@ export class Simulation {
       case EL.PLNT:
       case EL.SEED:
       case EL.SPNG:
-        if (temp > 290 && Math.random() < 0.14) {
+        if (temp > 290 && this.randFloat() < 0.14) {
           this.type[i] = EL.FIRE;
           this.life[i] = 45;
           this.temp[i] = 850;
@@ -801,7 +1230,7 @@ export class Simulation {
         }
         break;
       case EL.COAL:
-        if (temp > 370 && Math.random() < 0.04) {
+        if (temp > 370 && this.randFloat() < 0.04) {
           this.type[i] = EL.FIRE;
           this.life[i] = 95;
           this.temp[i] = 1050;
@@ -809,10 +1238,7 @@ export class Simulation {
         }
         break;
       case EL.YEST:
-        if (temp > 55) {
-          this.type[i] = EL.ASH;
-          return true;
-        }
+        if (temp > 55) { this.type[i] = EL.ASH; return true; }
         break;
       case EL.MITE:
         if (temp > 85 || temp < -15) {
@@ -833,157 +1259,224 @@ export class Simulation {
     return false;
   }
 
-  // --- Main Simulation Step ---
+  // --- Main Simulation Step (Chunk-accelerated) ---
   step() {
     this.tickCount++;
     this.updated.fill(0);
 
     this.updateAir();
+    this.stepRadiationRays();
     this.updateHeat();
 
     const w = this.width;
     const h = this.height;
+    const cw = this.cw;
+    const ch = this.ch;
     const flipX = (this.tickCount & 1) === 1;
     const upwardGravity = this.settings.gravityMode === 'up';
     const bioRate = this.settings.bioGrowthRate ?? 1.0;
 
-    for (let ry = 0; ry < h; ry++) {
-      const y = upwardGravity ? ry : h - 1 - ry;
-      for (let rx = 0; rx < w; rx++) {
-        const x = flipX ? w - 1 - rx : rx;
-        const i = y * w + x;
-        if (this.updated[i]) continue;
+    for (let rcy = 0; rcy < ch; rcy++) {
+      const cy = upwardGravity ? rcy : ch - 1 - rcy;
+      const yStart = cy * 8;
+      const yEnd = yStart + 8 < h ? yStart + 8 : h;
+      const chunkRow = cy * cw;
 
-        const t = this.type[i];
-        if (t === EL.EMPT) continue;
-        this.updated[i] = 1;
+      for (let rcx = 0; rcx < cw; rcx++) {
+        const cx = flipX ? cw - 1 - rcx : rcx;
+        if (!this.chunkActive[chunkRow + cx]) continue;
 
-        if (this.applyEnvironmentTransitions(x, y, i)) continue;
+        const xStart = cx * 8;
+        const xEnd = xStart + 8 < w ? xStart + 8 : w;
 
-        const el = ELEMENTS[t];
+        for (let ry = yStart; ry < yEnd; ry++) {
+          const y = upwardGravity ? ry : yEnd - 1 - (ry - yStart);
+          const rowOff = y * w;
+          for (let rx = xStart; rx < xEnd; rx++) {
+            const x = flipX ? xEnd - 1 - (rx - xStart) : rx;
+            const i = rowOff + x;
+            if (this.updated[i]) continue;
 
-        // --- Special Element Logic ---
-        if (t === EL.CLNE || t === EL.BCLN) {
-          this.stepCloner(x, y, i);
-          continue;
-        }
-        if (t === EL.VOID) {
-          this.stepVoid(x, y);
-          continue;
-        }
-        if (t === EL.BHOL) {
-          this.stepGravityWell(x, y, -1);
-          continue;
-        }
-        if (t === EL.WHOL) {
-          this.stepGravityWell(x, y, 1);
-          continue;
-        }
-        if (t === EL.FAN) {
-          this.addAirForce(x, y - 3, 0, -3.5, 1.5, 2);
-          continue;
-        }
-        if (t === EL.BTRY) {
-          this.stepBattery(x, y, i);
-          continue;
-        }
-        if (t === EL.SPRK) {
-          this.stepSpark(x, y, i);
-          continue;
-        }
-        if (t === EL.THDR) {
-          this.stepLightning(x, y, i);
-          continue;
-        }
-        if (t === EL.RCKT) {
-          this.stepRocket(x, y, i);
-          continue;
-        }
-        if (t === EL.FWRK) {
-          this.stepFirework(x, y, i);
-          continue;
-        }
-        if (t === EL.NEUT) {
-          this.stepNeutron(x, y, i);
-          continue;
-        }
-        if (t === EL.PHOT) {
-          this.stepPhoton(x, y, i);
-          continue;
-        }
-        if (t === EL.URAN) {
-          if (Math.random() < 0.015) {
-            this.temp[i] += 12;
-            const d = (Math.random() * 8) | 0;
-            const nx = this.resolveX(x + DX8[d]);
-            const ny = y + DY8[d];
-            if (this.inBounds(nx, ny) && this.type[ny * w + nx] === EL.EMPT) {
-              this.setCell(nx, ny, EL.NEUT);
+            const t = this.type[i];
+            if (t === EL.EMPT) continue;
+            this.updated[i] = 1;
+
+            if (this.applyEnvironmentTransitions(x, y, i)) {
+              this.markChunk(x, y);
+              continue;
+            }
+
+            if (t === EL.VIBR) {
+              this.stepVibranium(x, y, i);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.CLNE || t === EL.BCLN) {
+              this.stepCloner(x, y, i);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.VOID) {
+              this.stepVoid(x, y);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.BHOL) {
+              this.stepGravityWell(x, y, -1);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.WHOL) {
+              this.stepGravityWell(x, y, 1);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.FAN) {
+              this.addAirForce(x, y - 3, 0, -3.5, 1.5, 2);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.HEAT || t === EL.COOL) {
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.BTRY) {
+              this.stepBattery(x, y, i);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.SPRK) {
+              this.stepSpark(x, y, i);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.THDR) {
+              this.stepLightning(x, y, i);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.RCKT) {
+              this.stepRocket(x, y, i);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.FWRK) {
+              this.stepFirework(x, y, i);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.NEUT) {
+              this.stepNeutron(x, y, i);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.PHOT) {
+              this.stepPhoton(x, y, i);
+              this.markChunk(x, y);
+              continue;
+            }
+
+            // Radioactive emitters & criticality cooldown
+            if (t === EL.RADM) {
+              if (this.randFloat() < 0.22) this.spawnRadiationRay(x, y, 1.8, 70);
+              this.temp[i] = Math.min(180, this.temp[i] + 0.08);
+              this.markChunk(x, y);
+            } else if (t === EL.PLUT) {
+              // Sub-critical PLUT cools its criticality counter slowly; high density + reflectors push it past threshold!
+              if (this.life[i] > 0 && (this.tickCount & 1)) this.life[i]--;
+              if (this.randFloat() < 0.1) this.spawnRadiationRay(x, y, 1.35, 80);
+              if (this.randFloat() < 0.008) this.temp[i] += 12;
+              this.markChunk(x, y);
+            } else if (t === EL.URAN) {
+              if (this.life[i] > 0 && (this.tickCount & 3) === 0) this.life[i]--;
+              if (this.randFloat() < 0.035) this.spawnRadiationRay(x, y, 0.9, 65);
+              if (this.randFloat() < 0.012) {
+                this.temp[i] += 8;
+                const d = this.randInt(8);
+                const nx = this.resolveX(x + DX8[d]);
+                const ny = y + DY8[d];
+                if (this.inBounds(nx, ny) && this.type[ny * w + nx] === EL.EMPT) {
+                  this.setCell(nx, ny, EL.NEUT);
+                }
+              }
+              this.markChunk(x, y);
+            } else if (t === EL.DEUT) {
+              if (this.life[i] > 0 && (this.tickCount & 1)) this.life[i]--;
+              this.markChunk(x, y);
+            }
+
+            if (t === EL.FIRE) {
+              this.stepFire(x, y, i);
+              this.markChunk(x, y);
+              if (this.type[i] !== EL.FIRE) continue;
+            } else if (t === EL.PLSM) {
+              this.stepPlasma(x, y, i);
+              this.markChunk(x, y);
+              if (this.type[i] !== EL.PLSM) continue;
+            } else if (t === EL.SMKE) {
+              this.life[i]--;
+              this.markChunk(x, y);
+              if (this.life[i] <= 0) {
+                this.type[i] = EL.EMPT;
+                this.particleCount--;
+                continue;
+              }
+            } else if (t === EL.BUBB) {
+              this.stepBubble(x, y, i);
+              this.markChunk(x, y);
+              if (this.type[i] !== EL.BUBB) continue;
+            }
+
+            if (t === EL.LAVA) this.stepLava(x, y, i);
+            else if (t === EL.WATR || t === EL.SLTW || t === EL.HWTR) this.stepWater(x, y, i, t);
+            else if (t === EL.ACID || t === EL.ACVG) this.stepAcid(x, y, i, t === EL.ACVG);
+            else if (t === EL.LN2) this.stepLN2(x, y, i);
+            else if (t === EL.DRYC) this.stepDryIce(x, y, i);
+            else if (t === EL.LO2) this.stepLO2(x, y, i);
+            else if (t === EL.CLOR) this.stepChlorine(x, y, i);
+            else if (t === EL.ASH) this.stepAsh(x, y, i);
+            else if (t === EL.SOAP) this.stepSoap(x, y, i);
+            else if (t === EL.SPNG) this.stepSponge(x, y, i);
+            else if (t === EL.SEED) this.stepSeed(x, y, i, bioRate);
+            else if (t === EL.PLNT) this.stepPlant(x, y, i, bioRate);
+            else if (t === EL.FUNG) this.stepFungus(x, y, i, bioRate);
+            else if (t === EL.MITE) {
+              this.stepMite(x, y, i, bioRate);
+              this.markChunk(x, y);
+              continue;
+            } else if (t === EL.YEST) this.stepYeast(x, y, i, bioRate);
+            else if (t === EL.VIRS) {
+              this.stepVirus(x, y, i, bioRate);
+              this.markChunk(x, y);
+            } else if (t === EL.CO2) this.stepCO2(x, y, i);
+            else if (t === EL.O2) this.stepO2(x, y, i);
+            else if (t === EL.H2) this.stepH2(x, y, i);
+
+            const currEl = ELEMENTS[this.type[i]];
+            if (!currEl || currEl.state === STATE.EMPTY || currEl.state === STATE.SOLID) continue;
+
+            if (Math.abs(this.vx[i]) > 0.35 || Math.abs(this.vy[i]) > 0.35) {
+              if (this.stepVelocity(x, y, i, currEl)) {
+                this.markChunk(x, y);
+                continue;
+              }
+            }
+
+            if (currEl.state === STATE.POWDER) {
+              this.movePowder(x, y, i, currEl);
+            } else if (currEl.state === STATE.LIQUID) {
+              this.moveLiquid(x, y, i, currEl);
+            } else if (currEl.state === STATE.GAS) {
+              this.moveGas(x, y, i, currEl);
+              this.markChunk(x, y);
             }
           }
         }
-        if (t === EL.PLUT) {
-          if (Math.random() < 0.008) {
-            this.temp[i] += 18;
-          }
-        }
-
-        // Fire / Plasma / Smoke / Bubble lifetime & interactions
-        if (t === EL.FIRE) {
-          this.stepFire(x, y, i);
-          if (this.type[i] !== EL.FIRE) continue;
-        } else if (t === EL.PLSM) {
-          this.stepPlasma(x, y, i);
-          if (this.type[i] !== EL.PLSM) continue;
-        } else if (t === EL.SMKE) {
-          this.life[i]--;
-          if (this.life[i] <= 0) {
-            this.type[i] = EL.EMPT;
-            this.particleCount--;
-            continue;
-          }
-        } else if (t === EL.BUBB) {
-          this.stepBubble(x, y, i);
-          if (this.type[i] !== EL.BUBB) continue;
-        }
-
-        // Reactions with neighbors
-        if (t === EL.LAVA) this.stepLava(x, y, i);
-        else if (t === EL.WATR || t === EL.SLTW) this.stepWater(x, y, i, t);
-        else if (t === EL.ACID) this.stepAcid(x, y, i);
-        else if (t === EL.LN2) this.stepLN2(x, y, i);
-        else if (t === EL.SOAP) this.stepSoap(x, y, i);
-        else if (t === EL.SPNG) this.stepSponge(x, y, i);
-        else if (t === EL.SEED) this.stepSeed(x, y, i, bioRate);
-        else if (t === EL.PLNT) this.stepPlant(x, y, i, bioRate);
-        else if (t === EL.FUNG) this.stepFungus(x, y, i, bioRate);
-        else if (t === EL.MITE) {
-          this.stepMite(x, y, i, bioRate);
-          continue;
-        } else if (t === EL.YEST) this.stepYeast(x, y, i, bioRate);
-        else if (t === EL.VIRS) this.stepVirus(x, y, i, bioRate);
-        else if (t === EL.CO2) this.stepCO2(x, y, i);
-        else if (t === EL.O2) this.stepO2(x, y, i);
-
-        // If particle became empty or solid during reaction, skip movement
-        const currEl = ELEMENTS[this.type[i]];
-        if (!currEl || currEl.state === STATE.EMPTY || currEl.state === STATE.SOLID) continue;
-
-        // Momentum / Velocity integration for moving particles
-        if (Math.abs(this.vx[i]) > 0.35 || Math.abs(this.vy[i]) > 0.35) {
-          if (this.stepVelocity(x, y, i, currEl)) continue;
-        }
-
-        // Standard cellular movement by state
-        if (currEl.state === STATE.POWDER) {
-          this.movePowder(x, y, i, currEl);
-        } else if (currEl.state === STATE.LIQUID) {
-          this.moveLiquid(x, y, i, currEl);
-        } else if (currEl.state === STATE.GAS) {
-          this.moveGas(x, y, i, currEl);
-        }
       }
     }
+
+    this.chunkActive.set(this.chunkNext);
+    this.chunkNext.fill(0);
   }
 
   resolveX(x) {
@@ -1004,18 +1497,19 @@ export class Simulation {
     return false;
   }
 
-  // --- Velocity Sub-stepper ---
   stepVelocity(x, y, i, el) {
-    const [gx, gy] = this.getGravity(x, y);
+    this.computeGravity(x, y);
     if (el.state === STATE.POWDER || el.state === STATE.LIQUID) {
-      this.vx[i] += gx * 0.4;
-      this.vy[i] += gy * 0.4;
+      this.vx[i] += this._gx * 0.4;
+      this.vy[i] += this._gy * 0.4;
     }
     if (this.settings.airEnabled) {
-      const air = this.getAirAt(x, y);
+      const ax = Math.max(0, Math.min(this.aw - 1, x >> 2));
+      const ay = Math.max(0, Math.min(this.ah - 1, y >> 2));
+      const ai = ay * this.aw + ax;
       const dragFactor = el.state === STATE.GAS ? 0.25 : 0.08;
-      this.vx[i] += air.vx * dragFactor;
-      this.vy[i] += air.vy * dragFactor;
+      this.vx[i] += this.airVx[ai] * dragFactor;
+      this.vy[i] += this.airVy[ai] * dragFactor;
     }
 
     const vx = Math.max(-5, Math.min(5, this.vx[i]));
@@ -1030,15 +1524,14 @@ export class Simulation {
     }
 
     const rx = this.resolveX(tx);
-    if (!this.inBounds(rx, ty)) {
+    if (rx < 0 || rx >= this.width || ty < 0 || ty >= this.height) {
       if (this.handleOutOfBounds(i)) return true;
       return false;
     }
 
-    const ti = this.idx(rx, ty);
+    const ti = ty * this.width + rx;
     const targetEl = ELEMENTS[this.type[ti]];
 
-    // Shock-sensitive explosives
     if ((this.type[i] === EL.NITR || this.type[i] === EL.BOMB) && targetEl.state === STATE.SOLID) {
       if (Math.hypot(vx, vy) > 2.1) {
         this.explode(x, y, this.type[i] === EL.BOMB ? 14 : 11, 1.45, 1700, 0.7);
@@ -1050,97 +1543,104 @@ export class Simulation {
       this.vx[i] = vx * 0.92;
       this.vy[i] = vy * 0.92;
       this.swapCells(i, ti);
+      this.markChunk(rx, ty);
       return true;
     }
 
-    // Dampen on collision
     this.vx[i] = -vx * 0.25;
     this.vy[i] = -vy * 0.25;
     return false;
   }
 
-  // --- Powder Movement ---
   movePowder(x, y, i, el) {
     const dirY = this.settings.gravityMode === 'up' ? -1 : 1;
     const ny = y + dirY;
 
-    // Air wind influence for very light powders
     if (this.settings.airEnabled && el.density < 30) {
-      const air = this.getAirAt(x, y);
-      if (Math.abs(air.vx) > 0.6 || Math.abs(air.vy) > 0.6) {
-        const wx = this.resolveX(x + Math.sign(air.vx));
-        const wy = y + Math.sign(air.vy);
-        if (this.inBounds(wx, wy)) {
-          const wi = this.idx(wx, wy);
+      const ai = (y >> 2) * this.aw + (x >> 2);
+      const avx = this.airVx[ai];
+      const avy = this.airVy[ai];
+      if (Math.abs(avx) > 0.6 || Math.abs(avy) > 0.6) {
+        const wx = this.resolveX(x + Math.sign(avx));
+        const wy = y + Math.sign(avy);
+        if (wx >= 0 && wx < this.width && wy >= 0 && wy < this.height) {
+          const wi = wy * this.width + wx;
           if (this.type[wi] === EL.EMPT) {
             this.swapCells(i, wi);
+            this.markChunk(wx, wy);
             return;
           }
         }
       }
     }
 
-    if (!this.inBounds(x, ny)) {
+    if (ny < 0 || ny >= this.height) {
       this.handleOutOfBounds(i);
       return;
     }
 
-    const downIdx = this.idx(x, ny);
+    const downIdx = ny * this.width + x;
     const downEl = ELEMENTS[this.type[downIdx]];
     if (this.type[downIdx] === EL.EMPT || ((downEl.state === STATE.LIQUID || downEl.state === STATE.GAS) && downEl.density < el.density)) {
       this.swapCells(i, downIdx);
+      this.markChunk(x, ny);
       return;
     }
 
-    const dir1 = Math.random() < 0.5 ? -1 : 1;
-    for (const dx of [dir1, -dir1]) {
+    const d1 = (this.rand() & 1) ? 1 : -1;
+    for (let k = 0; k < 2; k++) {
+      const dx = k === 0 ? d1 : -d1;
       const nx = this.resolveX(x + dx);
-      if (!this.inBounds(nx, ny)) continue;
-      const diagIdx = this.idx(nx, ny);
+      if (nx < 0 || nx >= this.width) continue;
+      const diagIdx = ny * this.width + nx;
       const diagEl = ELEMENTS[this.type[diagIdx]];
       if (this.type[diagIdx] === EL.EMPT || ((diagEl.state === STATE.LIQUID || diagEl.state === STATE.GAS) && diagEl.density < el.density)) {
         this.swapCells(i, diagIdx);
+        this.markChunk(nx, ny);
         return;
       }
     }
   }
 
-  // --- Liquid Movement ---
   moveLiquid(x, y, i, el) {
     const dirY = this.settings.gravityMode === 'up' ? -1 : 1;
     const ny = y + dirY;
 
     if (this.settings.gravityMode === 'zero') {
-      const dx = ((Math.random() * 3) | 0) - 1;
-      const dy = ((Math.random() * 3) | 0) - 1;
+      const dx = this.randInt(3) - 1;
+      const dy = this.randInt(3) - 1;
       const nx = this.resolveX(x + dx);
       const zy = y + dy;
-      if (this.inBounds(nx, zy) && this.type[zy * this.width + nx] === EL.EMPT) {
+      if (nx >= 0 && nx < this.width && zy >= 0 && zy < this.height && this.type[zy * this.width + nx] === EL.EMPT) {
         this.swapCells(i, zy * this.width + nx);
+        this.markChunk(nx, zy);
       }
       return;
     }
 
-    if (this.inBounds(x, ny)) {
-      const downIdx = this.idx(x, ny);
+    if (ny >= 0 && ny < this.height) {
+      const downIdx = ny * this.width + x;
       const downEl = ELEMENTS[this.type[downIdx]];
       if (
         this.type[downIdx] === EL.EMPT ||
         downEl.state === STATE.GAS ||
-        (downEl.state === STATE.LIQUID && downEl.density < el.density && Math.random() < 0.7)
+        (downEl.state === STATE.LIQUID && downEl.density < el.density && this.randFloat() < 0.7)
       ) {
         this.swapCells(i, downIdx);
+        this.markChunk(x, ny);
         return;
       }
 
-      const dir1 = Math.random() < 0.5 ? -1 : 1;
-      for (const dx of [dir1, -dir1]) {
+      const d1 = (this.rand() & 1) ? 1 : -1;
+      for (let k = 0; k < 2; k++) {
+        const dx = k === 0 ? d1 : -d1;
         const nx = this.resolveX(x + dx);
-        if (!this.inBounds(nx, ny)) continue;
-        const diagIdx = this.idx(nx, ny);
+        if (nx < 0 || nx >= this.width) continue;
+        const diagIdx = ny * this.width + nx;
         const diagEl = ELEMENTS[this.type[diagIdx]];
         if (this.type[diagIdx] === EL.EMPT || diagEl.state === STATE.GAS || (diagEl.state === STATE.LIQUID && diagEl.density < el.density)) {
           this.swapCells(i, diagIdx);
+          this.markChunk(nx, ny);
           return;
         }
       }
@@ -1148,57 +1648,159 @@ export class Simulation {
       return;
     }
 
-    // Horizontal dispersion
     const disp = el.dispersion || 3;
-    const dir = Math.random() < 0.5 ? -1 : 1;
+    const dir = (this.rand() & 1) ? 1 : -1;
     let bestIdx = -1;
+    let bestX = x;
     for (let s = 1; s <= disp; s++) {
       const nx = this.resolveX(x + dir * s);
-      if (!this.inBounds(nx, y)) break;
-      const si = this.idx(nx, y);
+      if (nx < 0 || nx >= this.width) break;
+      const si = y * this.width + nx;
       const sEl = ELEMENTS[this.type[si]];
-      if (this.type[si] === EL.EMPT || sEl.state === STATE.GAS || (sEl.state === STATE.LIQUID && sEl.density < el.density && Math.random() < 0.45)) {
+      if (this.type[si] === EL.EMPT || sEl.state === STATE.GAS || (sEl.state === STATE.LIQUID && sEl.density < el.density && this.randFloat() < 0.45)) {
         bestIdx = si;
+        bestX = nx;
       } else {
         break;
       }
     }
     if (bestIdx !== -1) {
       this.swapCells(i, bestIdx);
+      this.markChunk(bestX, y);
     }
   }
 
-  // --- Gas Movement ---
+  // --- Billowy Cohesive Gas Movement ---
   moveGas(x, y, i, el) {
-    // Gases drift with air velocity if present
-    let dx = ((Math.random() * 3) | 0) - 1;
-    let dy = el.density > 1.0 ? 1 : -1; // CO2 sinks, light gases rise
+    const w = this.width;
+    const h = this.height;
+    const selfType = el.id;
 
-    if (this.settings.gravityMode === 'up') dy = -dy;
-    if (this.settings.gravityMode === 'zero') dy = ((Math.random() * 3) | 0) - 1;
+    let sameCount = 0;
+    let pullX = 0;
+    let pullY = 0;
 
-    if (this.settings.airEnabled) {
-      const air = this.getAirAt(x, y);
-      if (Math.abs(air.vx) > 0.35) dx = Math.sign(air.vx);
-      if (Math.abs(air.vy) > 0.55) dy = Math.sign(air.vy);
+    for (let oy = -2; oy <= 2; oy += 2) {
+      const sy = y + oy;
+      if (sy < 0 || sy >= h) continue;
+      const sRow = sy * w;
+      for (let ox = -2; ox <= 2; ox += 2) {
+        if (ox === 0 && oy === 0) continue;
+        const sx = this.resolveX(x + ox);
+        if (sx >= 0 && sx < w && this.type[sRow + sx] === selfType) {
+          sameCount++;
+          pullX += ox;
+          pullY += oy;
+        }
+      }
+    }
+    if (x > 0 && this.type[i - 1] === selfType) { sameCount++; pullX -= 1; }
+    if (x < w - 1 && this.type[i + 1] === selfType) { sameCount++; pullX += 1; }
+    if (y > 0 && this.type[i - w] === selfType) { sameCount++; pullY -= 1; }
+    if (y < h - 1 && this.type[i + w] === selfType) { sameCount++; pullY += 1; }
+
+    const tempBias = (this.temp[i] - 22) * 0.004;
+    const netDensity = el.density - tempBias;
+    let dy = 0;
+    if (netDensity < 0.72) {
+      dy = this.randFloat() < 0.72 ? -1 : 0;
+    } else if (netDensity > 1.15) {
+      dy = this.randFloat() < 0.72 ? 1 : 0;
+    } else {
+      const r = this.randFloat();
+      dy = r < 0.28 ? -1 : r < 0.52 ? 1 : 0;
     }
 
-    if (Math.random() < 0.25) dy = 0;
+    if (this.settings.gravityMode === 'up') dy = -dy;
+    if (this.settings.gravityMode === 'zero') dy = this.randInt(3) - 1;
+
+    let dx = 0;
+    if (sameCount <= 2 && (pullX !== 0 || pullY !== 0)) {
+      dx = pullX > 0 ? 1 : pullX < 0 ? -1 : 0;
+      if (this.randFloat() < 0.65) {
+        dy = pullY > 0 ? 1 : pullY < 0 ? -1 : dy;
+      }
+    } else if (sameCount >= 5) {
+      const curl = ((x >> 2) + (y >> 2) + (this.tickCount >> 2)) & 3;
+      dx = curl === 0 ? 1 : curl === 1 ? -1 : (this.randInt(3) - 1);
+    } else {
+      dx = this.randInt(3) - 1;
+    }
+
+    if (this.settings.airEnabled) {
+      const ai = (y >> 2) * this.aw + (x >> 2);
+      const avx = this.airVx[ai];
+      const avy = this.airVy[ai];
+      if (Math.abs(avx) > 0.35) dx = Math.sign(avx);
+      if (Math.abs(avy) > 0.55) dy = Math.sign(avy);
+    }
 
     const nx = this.resolveX(x + dx);
     const ny = y + dy;
-    if (!this.inBounds(nx, ny)) {
+    if (nx < 0 || nx >= w || ny < 0 || ny >= h) {
       if (this.settings.edgeMode === 'void') {
         this.type[i] = EL.EMPT;
         this.particleCount--;
+      } else if (dx !== 0) {
+        const lx = this.resolveX(x + (this.rand() & 1 ? 1 : -1));
+        if (lx >= 0 && lx < w && this.type[y * w + lx] === EL.EMPT) {
+          this.swapCells(i, y * w + lx);
+        }
       }
       return;
     }
 
-    const ni = this.idx(nx, ny);
+    const ni = ny * w + nx;
     const targetEl = ELEMENTS[this.type[ni]];
-    if (this.type[ni] === EL.EMPT || (targetEl.state === STATE.GAS && targetEl.density > el.density && dy < 0)) {
+    if (
+      this.type[ni] === EL.EMPT ||
+      (targetEl.state === STATE.GAS && ((dy < 0 && targetEl.density > el.density) || (dy > 0 && targetEl.density < el.density)))
+    ) {
       this.swapCells(i, ni);
+      this.markChunk(nx, ny);
+    } else if (dy !== 0) {
+      const side = (this.rand() & 1) ? 1 : -1;
+      const sx = this.resolveX(x + side);
+      if (sx >= 0 && sx < w && this.type[y * w + sx] === EL.EMPT) {
+        this.swapCells(i, y * w + sx);
+        this.markChunk(sx, y);
+      }
+    }
+  }
+
+  // --- Vibranium Energy Absorption, Resonance & Self-Detonating Bombs ---
+  stepVibranium(x, y, i) {
+    if (this.temp[i] > 70) {
+      const absorbed = (this.temp[i] - 70) * 0.08;
+      this.life[i] = Math.min(1000, this.life[i] + Math.max(1, absorbed | 0));
+      this.temp[i] -= absorbed * 0.5;
+    }
+
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (nx < 0 || nx >= this.width || ny < 0 || ny >= this.height) continue;
+      const ni = ny * this.width + nx;
+      const nt = this.type[ni];
+
+      if (nt === EL.PLUT) this.life[i] = Math.min(1000, this.life[i] + 5);
+      else if (nt === EL.RADM) this.life[i] = Math.min(1000, this.life[i] + 7);
+      else if (nt === EL.DEUT) this.life[i] = Math.min(1000, this.life[i] + 3);
+      else if (nt === EL.URAN) this.life[i] = Math.min(1000, this.life[i] + 2);
+      else if (nt === EL.FIRE || nt === EL.LAVA || nt === EL.PLSM) {
+        this.life[i] = Math.min(1000, this.life[i] + 4);
+      } else if (nt === EL.VIBR) {
+        const diff = this.life[ni] - this.life[i];
+        if (diff > 4) {
+          const share = diff >> 2;
+          this.life[i] += share;
+          this.life[ni] -= share;
+        }
+      }
+    }
+
+    if (this.life[i] >= 500) {
+      this.detonateVibranium(x, y);
     }
   }
 
@@ -1206,28 +1808,20 @@ export class Simulation {
   stepCloner(x, y, i) {
     let cloned = this.ctype[i];
     if (cloned === 0) {
-      // Check neighbors to memorize first valid element
       for (let d = 0; d < 8; d++) {
         const nx = this.resolveX(x + DX8[d]);
         const ny = y + DY8[d];
         if (!this.inBounds(nx, ny)) continue;
         const nt = this.type[ny * this.width + nx];
-        if (
-          nt !== EL.EMPT &&
-          nt !== EL.CLNE &&
-          nt !== EL.BCLN &&
-          nt !== EL.WALL &&
-          nt !== EL.VOID &&
-          nt !== EL.DMND
-        ) {
+        if (nt !== EL.EMPT && nt !== EL.CLNE && nt !== EL.BCLN && nt !== EL.WALL && nt !== EL.VOID && nt !== EL.DMND) {
           this.ctype[i] = nt;
           cloned = nt;
           break;
         }
       }
     }
-    if (cloned > 0 && Math.random() < 0.32) {
-      const d = (Math.random() * 8) | 0;
+    if (cloned > 0 && this.randFloat() < 0.32) {
+      const d = this.randInt(8);
       const nx = this.resolveX(x + DX8[d]);
       const ny = y + DY8[d];
       if (this.inBounds(nx, ny) && this.type[ny * this.width + nx] === EL.EMPT) {
@@ -1251,13 +1845,11 @@ export class Simulation {
   }
 
   stepGravityWell(x, y, polarity) {
-    // polarity -1 = Black Hole (pull in), +1 = White Hole (push out)
     const r = 18;
     if (this.settings.airEnabled) {
       this.addAirForce(x, y, 0, 0, polarity * 2.5, 4);
     }
 
-    // Consume touching matter for Black Hole
     if (polarity === -1) {
       for (let d = 0; d < 8; d++) {
         const nx = this.resolveX(x + DX8[d]);
@@ -1272,10 +1864,9 @@ export class Simulation {
       }
     }
 
-    // Apply radial velocity to subset of nearby cells for speed
     for (let s = 0; s < 14; s++) {
-      const dx = ((Math.random() * (r * 2 + 1)) | 0) - r;
-      const dy = ((Math.random() * (r * 2 + 1)) | 0) - r;
+      const dx = this.randInt(r * 2 + 1) - r;
+      const dy = this.randInt(r * 2 + 1) - r;
       if (dx === 0 && dy === 0) continue;
       const dist = Math.hypot(dx, dy);
       if (dist > r) continue;
@@ -1292,6 +1883,7 @@ export class Simulation {
       const force = ((r - dist) / r) * 1.4 * polarity;
       this.vx[pi] += (dx / dist) * force;
       this.vy[pi] += (dy / dist) * force;
+      this.markChunk(px, py);
     }
   }
 
@@ -1308,12 +1900,13 @@ export class Simulation {
       } else if (
         nt === EL.WIRE || nt === EL.METL || nt === EL.IRON ||
         nt === EL.COPP || nt === EL.GOLD || nt === EL.PSCN ||
-        (nt === EL.SWCH && this.life[ni] >= 10)
+        nt === EL.VIBR || (nt === EL.SWCH && this.life[ni] >= 10)
       ) {
         this.ctype[ni] = nt;
         this.type[ni] = EL.SPRK;
         this.life[ni] = 4;
         this.updated[ni] = 1;
+        this.markChunk(nx, ny);
       }
     }
   }
@@ -1321,7 +1914,6 @@ export class Simulation {
   stepSpark(x, y, i) {
     const orig = this.ctype[i];
     if (this.life[i] === 4 && orig !== EL.EMPT) {
-      // Conduct to neighbors
       for (let d = 0; d < 8; d++) {
         const nx = this.resolveX(x + DX8[d]);
         const ny = y + DY8[d];
@@ -1330,17 +1922,16 @@ export class Simulation {
         const nt = this.type[ni];
         if (nt === EL.EMPT || nt === EL.SPRK) continue;
 
-        // Ignite flammables / explosives
-        if (nt === EL.C4) {
-          this.explode(nx, ny, 16, 1.8, 2200, 0.75);
-          continue;
-        }
-        if (nt === EL.NITR || nt === EL.BOMB) {
-          this.explode(nx, ny, 13, 1.5, 1700, 0.7);
-          continue;
-        }
-        if (nt === EL.GUNP) {
-          this.explode(nx, ny, 6, 0.9, 1100, 0.8);
+        if (nt === EL.C4) { this.explode(nx, ny, 16, 1.8, 2200, 0.75); continue; }
+        if (nt === EL.NITR || nt === EL.BOMB) { this.explode(nx, ny, 13, 1.5, 1700, 0.7); continue; }
+        if (nt === EL.GUNP) { this.explode(nx, ny, 6, 0.9, 1100, 0.8); continue; }
+        if (nt === EL.THRM) { this.temp[ni] = 700; continue; }
+        if (nt === EL.VIBR) {
+          this.life[ni] = Math.min(1000, this.life[ni] + 55);
+          this.ctype[ni] = EL.VIBR;
+          this.type[ni] = EL.SPRK;
+          this.life[ni] = 4;
+          this.updated[ni] = 1;
           continue;
         }
         if (nt === EL.GAS || nt === EL.H2 || nt === EL.OIL || nt === EL.DUST) {
@@ -1354,30 +1945,14 @@ export class Simulation {
           this.life[ni] = 24;
           continue;
         }
-        if (nt === EL.HEAT) {
-          this.temp[ni] = Math.min(2500, this.temp[ni] + 350);
-          continue;
-        }
-        if (nt === EL.COOL) {
-          this.temp[ni] = Math.max(-260, this.temp[ni] - 80);
-          continue;
-        }
-        if (nt === EL.FAN) {
-          this.addAirForce(nx, ny - 4, 0, -8, 4, 3);
-          continue;
-        }
-
-        // Semiconductor & conductor rules
-        if (nt === EL.INST) {
-          this.sparkInstantWire(nx, ny);
-          continue;
-        }
+        if (nt === EL.HEAT) { this.temp[ni] = Math.min(2500, this.temp[ni] + 350); continue; }
+        if (nt === EL.COOL) { this.temp[ni] = Math.max(-260, this.temp[ni] - 80); continue; }
+        if (nt === EL.FAN) { this.addAirForce(nx, ny - 4, 0, -8, 4, 3); continue; }
+        if (nt === EL.INST) { this.sparkInstantWire(nx, ny); continue; }
         if (nt === EL.SWCH) {
-          if (orig === EL.PSCN) {
-            this.life[ni] = 10; // Turn ON
-          } else if (orig === EL.NSCN) {
-            this.life[ni] = 0; // Turn OFF
-          } else if (this.life[ni] >= 10) {
+          if (orig === EL.PSCN) this.life[ni] = 10;
+          else if (orig === EL.NSCN) this.life[ni] = 0;
+          else if (this.life[ni] >= 10) {
             this.ctype[ni] = EL.SWCH;
             this.type[ni] = EL.SPRK;
             this.life[ni] = 4;
@@ -1385,11 +1960,7 @@ export class Simulation {
           }
           continue;
         }
-
-        if (orig === EL.NSCN && nt === EL.PSCN) {
-          // Diode blocks reverse current
-          continue;
-        }
+        if (orig === EL.NSCN && nt === EL.PSCN) continue;
 
         const nEl = ELEMENTS[nt];
         if (nEl.electric && nt !== EL.BTRY && this.life[ni] <= 0) {
@@ -1411,8 +1982,7 @@ export class Simulation {
       } else {
         this.type[i] = orig;
         this.ctype[i] = 0;
-        // Keep SWCH ON after spark passes through
-        this.life[i] = orig === EL.SWCH ? 10 : 0;
+        this.life[i] = orig === EL.SWCH ? 10 : orig === EL.VIBR ? 120 : 0;
       }
     }
   }
@@ -1420,7 +1990,7 @@ export class Simulation {
   stepLightning(x, y, i) {
     this.life[i]--;
     this.temp[i] = 3500;
-    this.addAirForce(x, y, (Math.random() - 0.5) * 4, 2, 3.5, 2);
+    this.addAirForce(x, y, (this.randFloat() - 0.5) * 4, 2, 3.5, 2);
 
     if (this.life[i] <= 0) {
       this.type[i] = EL.EMPT;
@@ -1428,7 +1998,7 @@ export class Simulation {
       return;
     }
 
-    const dx = ((Math.random() * 3) | 0) - 1;
+    const dx = this.randInt(3) - 1;
     const nx = this.resolveX(x + dx);
     const ny = y + 1;
     if (!this.inBounds(nx, ny)) {
@@ -1440,14 +2010,12 @@ export class Simulation {
     const ni = ny * this.width + nx;
     const nt = this.type[ni];
     if (nt === EL.EMPT) {
-      // Leave short glowing trail
       this.type[i] = EL.PLSM;
       this.life[i] = 6;
       this.setCell(nx, ny, EL.THDR, { life: this.life[i] });
       this.updated[ni] = 1;
-      // Occasional branch
-      if (Math.random() < 0.09) {
-        const bx = this.resolveX(x + (Math.random() < 0.5 ? -1 : 1));
+      if (this.randFloat() < 0.09) {
+        const bx = this.resolveX(x + (this.rand() & 1 ? -1 : 1));
         if (this.inBounds(bx, ny) && this.type[ny * this.width + bx] === EL.EMPT) {
           this.setCell(bx, ny, EL.THDR, { life: Math.max(4, this.life[i] - 10) });
         }
@@ -1470,14 +2038,13 @@ export class Simulation {
 
   stepRocket(x, y, i) {
     this.life[i]--;
-    const vx = this.vx[i] + (Math.random() - 0.5) * 0.12;
+    const vx = this.vx[i] + (this.randFloat() - 0.5) * 0.12;
     const vy = Math.max(-3.6, this.vy[i] - 0.18);
     this.vx[i] = vx;
     this.vy[i] = vy;
 
-    // Exhaust
     if (this.inBounds(x, y + 1) && this.type[(y + 1) * this.width + x] === EL.EMPT) {
-      this.setCell(x, y + 1, Math.random() < 0.7 ? EL.FIRE : EL.SMKE);
+      this.setCell(x, y + 1, this.randFloat() < 0.7 ? EL.FIRE : EL.SMKE);
     }
     this.addAirForce(x, y, 0, 2.5, 0.8, 1);
 
@@ -1500,24 +2067,22 @@ export class Simulation {
   stepFirework(x, y, i) {
     if (this.life[i] > 0) {
       this.life[i]--;
-      // Leave tiny spark trail
-      if (Math.random() < 0.35 && this.inBounds(x, y + 1) && this.type[(y + 1) * this.width + x] === EL.EMPT) {
+      if (this.randFloat() < 0.35 && this.inBounds(x, y + 1) && this.type[(y + 1) * this.width + x] === EL.EMPT) {
         this.setCell(x, y + 1, EL.FIRE, { life: 12 });
       }
       if (this.life[i] <= 0) {
-        // Burst into colorful radial ring!
-        const hue = this.ctype[i] || (1 + ((Math.random() * 6) | 0));
+        const hue = this.ctype[i] || (1 + this.randInt(6));
         this.emitEvent('explosion', 0.35);
         this.addAirForce(x, y, 0, 0, 4, 2);
         const burstCount = 26;
         for (let k = 0; k < burstCount; k++) {
-          const ang = (k / burstCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.2;
-          const spd = 1.6 + Math.random() * 2.1;
+          const ang = (k / burstCount) * Math.PI * 2 + (this.randFloat() - 0.5) * 0.2;
+          const spd = 1.6 + this.randFloat() * 2.1;
           const sx = this.resolveX(Math.round(x + Math.cos(ang) * 2));
           const sy = Math.round(y + Math.sin(ang) * 2);
           if (this.inBounds(sx, sy) && this.type[sy * this.width + sx] === EL.EMPT) {
             this.setCell(sx, sy, EL.FIRE, {
-              life: 24 + ((Math.random() * 18) | 0),
+              life: 24 + this.randInt(18),
               ctype: hue,
               vx: Math.cos(ang) * spd,
               vy: Math.sin(ang) * spd,
@@ -1526,13 +2091,13 @@ export class Simulation {
         }
         this.type[i] = EL.PLSM;
         this.life[i] = 8;
-        return;
       }
     }
   }
 
   stepNeutron(x, y, i) {
     this.life[i]--;
+    if (this.randFloat() < 0.35) this.spawnRadiationRay(x, y, 1.4, 55);
     if (this.life[i] <= 0) {
       this.type[i] = EL.EMPT;
       this.particleCount--;
@@ -1556,31 +2121,39 @@ export class Simulation {
     const nt = this.type[ni];
 
     if (nt === EL.PLUT) {
-      // Nuclear fission!
-      this.explode(nx, ny, 9, 1.35, 3200, 0.45);
-      for (let k = 0; k < 3; k++) {
-        const bx = this.resolveX(nx + (((Math.random() * 5) | 0) - 2));
-        const by = ny + (((Math.random() * 5) | 0) - 2);
-        if (this.inBounds(bx, by) && this.type[by * this.width + bx] === EL.EMPT) {
-          this.setCell(bx, by, EL.NEUT);
-        }
-      }
+      this.triggerCriticality(nx, ny);
+      return;
+    }
+
+    if (nt === EL.DEUT) {
+      this.blueFlash = Math.max(this.blueFlash, 0.8);
+      this.flashX = nx;
+      this.flashY = ny;
+      this.explode(nx, ny, 12, 1.65, 4200, 0.6);
+      this.emitRadiationBurst(nx, ny, 24, 2.5, 90);
+      return;
+    }
+
+    if (nt === EL.VIBR) {
+      this.life[ni] = Math.min(1000, this.life[ni] + 90);
+      this.vx[i] = -this.vx[i];
+      this.vy[i] = -this.vy[i];
       return;
     }
 
     if (nt === EL.URAN) {
       this.temp[ni] += 95;
-      if (Math.random() < 0.25) {
+      if (this.randFloat() < 0.25) {
         this.vx[i] = -this.vx[i];
         this.vy[i] = -this.vy[i];
         return;
       }
     }
 
-    if (nt === EL.WATR || nt === EL.SLTW) {
+    if (nt === EL.WATR || nt === EL.SLTW || nt === EL.HWTR) {
       this.temp[ni] += 25;
-      this.vx[i] *= 0.82;
-      this.vy[i] *= 0.82;
+      this.vx[i] *= nt === EL.HWTR ? 0.68 : 0.82;
+      this.vy[i] *= nt === EL.HWTR ? 0.68 : 0.82;
     }
 
     if (nt === EL.EMPT) {
@@ -1589,9 +2162,8 @@ export class Simulation {
       this.vx[i] = -this.vx[i];
       this.vy[i] = -this.vy[i];
     } else {
-      // Penetrates matter with slight deflection
-      this.vx[i] += (Math.random() - 0.5) * 0.4;
-      this.vy[i] += (Math.random() - 0.5) * 0.4;
+      this.vx[i] += (this.randFloat() - 0.5) * 0.4;
+      this.vy[i] += (this.randFloat() - 0.5) * 0.4;
       this.temp[ni] += 12;
       this.swapCells(i, ni);
     }
@@ -1622,13 +2194,37 @@ export class Simulation {
     const nt = this.type[ni];
     const nEl = ELEMENTS[nt];
 
+    if (nt === EL.CLOR || nt === EL.H2) {
+      for (let d = 0; d < 4; d++) {
+        const ax = this.resolveX(nx + DX4[d]);
+        const ay = ny + DY4[d];
+        if (!this.inBounds(ax, ay)) continue;
+        const ai = ay * this.width + ax;
+        if ((nt === EL.CLOR && this.type[ai] === EL.H2) || (nt === EL.H2 && this.type[ai] === EL.CLOR)) {
+          this.type[ni] = EL.ACVG;
+          this.type[ai] = EL.ACVG;
+          this.temp[ni] = 160;
+          this.type[i] = EL.EMPT;
+          this.particleCount--;
+          return;
+        }
+      }
+    }
+
+    if (nt === EL.VIBR) {
+      this.life[ni] = Math.min(1000, this.life[ni] + 24);
+      this.type[i] = EL.EMPT;
+      this.particleCount--;
+      return;
+    }
+
     if (nt === EL.EMPT || nEl.transparent || nEl.state === STATE.GAS) {
       if (nt === EL.GLAS || nt === EL.BGLA) {
-        this.ctype[i] = 1 + ((Math.random() * 5) | 0);
+        this.ctype[i] = 1 + this.randInt(5);
       }
       this.swapCells(i, ni);
     } else if (nEl.reflective) {
-      if (Math.random() < 0.5) this.vx[i] = -this.vx[i];
+      if (this.rand() & 1) this.vx[i] = -this.vx[i];
       else this.vy[i] = -this.vy[i];
     } else if (nt === EL.PSCN) {
       this.ctype[ni] = EL.PSCN;
@@ -1655,50 +2251,46 @@ export class Simulation {
       const nt = this.type[ni];
       const nEl = ELEMENTS[nt];
 
-      if (nt === EL.WATR || nt === EL.SLTW || nt === EL.CO2 || nt === EL.LN2) {
+      if (nt === EL.WATR || nt === EL.SLTW || nt === EL.CO2 || nt === EL.LN2 || nt === EL.DRYC) {
         this.type[i] = nt === EL.WATR ? EL.STEA : EL.SMKE;
         this.life[i] = 45;
-        if (nt === EL.WATR && Math.random() < 0.35) {
-          this.type[ni] = EL.STEA;
-        }
+        if (nt === EL.WATR && this.randFloat() < 0.35) this.type[ni] = EL.STEA;
         return;
       }
 
-      if (nEl.flammability > 0 && Math.random() < nEl.flammability * 0.18) {
-        if (nt === EL.C4) {
-          this.explode(nx, ny, 16, 1.8, 2200, 0.75);
-          return;
-        }
-        if (nt === EL.NITR) {
-          this.explode(nx, ny, 11, 1.4, 1700, 0.7);
-          return;
-        }
-        if (nt === EL.GUNP) {
-          this.explode(nx, ny, 6, 0.9, 1100, 0.8);
-          return;
-        }
-        if (nt === EL.H2 || nt === EL.GAS) {
-          this.explode(nx, ny, nt === EL.H2 ? 8 : 5, 0.95, 1300, 0.85);
+      if (nt === EL.LO2) {
+        this.explode(nx, ny, 7, 1.1, 1600, 0.9);
+        return;
+      }
+
+      if (nEl.flammability > 0 && this.randFloat() < nEl.flammability * 0.18) {
+        if (nt === EL.C4) { this.explode(nx, ny, 16, 1.8, 2200, 0.75); return; }
+        if (nt === EL.NITR) { this.explode(nx, ny, 11, 1.4, 1700, 0.7); return; }
+        if (nt === EL.GUNP) { this.explode(nx, ny, 6, 0.9, 1100, 0.8); return; }
+        if (nt === EL.H2 || nt === EL.GAS) { this.explode(nx, ny, nt === EL.H2 ? 8 : 5, 0.95, 1300, 0.85); return; }
+        if (nt === EL.THRM) {
+          this.type[ni] = EL.LAVA;
+          this.temp[ni] = 2850;
           return;
         }
         if (nt === EL.WOOD || nt === EL.COAL) {
-          if (Math.random() < 0.08) {
-            this.type[ni] = Math.random() < 0.4 ? EL.ASH : EL.FIRE;
+          if (this.randFloat() < 0.08) {
+            this.type[ni] = this.randFloat() < 0.4 ? EL.ASH : EL.FIRE;
             this.life[ni] = 48;
             this.temp[ni] = 900;
           }
         } else {
           this.type[ni] = EL.FIRE;
-          this.life[ni] = 32 + ((Math.random() * 25) | 0);
+          this.life[ni] = 32 + this.randInt(25);
           this.temp[ni] = 900;
         }
       }
     }
 
     if (this.life[i] <= 0) {
-      if (Math.random() < 0.35) {
+      if (this.randFloat() < 0.35) {
         this.type[i] = EL.SMKE;
-        this.life[i] = 65 + ((Math.random() * 55) | 0);
+        this.life[i] = 90 + this.randInt(70);
       } else {
         this.type[i] = EL.EMPT;
         this.particleCount--;
@@ -1709,6 +2301,7 @@ export class Simulation {
   stepPlasma(x, y, i) {
     this.life[i]--;
     this.temp[i] = Math.max(this.temp[i], 3800);
+    if (this.randFloat() < 0.15) this.spawnRadiationRay(x, y, 0.9, 45);
     for (let d = 0; d < 4; d++) {
       const nx = this.resolveX(x + DX4[d]);
       const ny = y + DY4[d];
@@ -1735,7 +2328,7 @@ export class Simulation {
       if (!this.inBounds(nx, ny)) continue;
       const nt = this.type[ny * this.width + nx];
       if (nt !== EL.EMPT && nt !== EL.BUBB && nt !== EL.SOAP && nt !== EL.WATR) {
-        if (Math.random() < 0.18) {
+        if (this.randFloat() < 0.18) {
           this.type[i] = EL.EMPT;
           this.particleCount--;
           return;
@@ -1751,7 +2344,7 @@ export class Simulation {
       if (!this.inBounds(nx, ny)) continue;
       const ni = ny * this.width + nx;
       const nt = this.type[ni];
-      if (nt === EL.WATR || nt === EL.SLTW) {
+      if (nt === EL.WATR || nt === EL.SLTW || nt === EL.HWTR) {
         this.type[i] = EL.STNE;
         this.temp[i] = 350;
         this.type[ni] = EL.STEA;
@@ -1761,6 +2354,9 @@ export class Simulation {
       if (nt === EL.ICE || nt === EL.SNOW) {
         this.type[ni] = EL.WATR;
         this.temp[i] -= 180;
+      }
+      if (this.temp[i] > 2000 && (nt === EL.METL || nt === EL.IRON || nt === EL.STNE)) {
+        this.temp[ni] += 260;
       }
     }
   }
@@ -1773,23 +2369,34 @@ export class Simulation {
       const ni = ny * this.width + nx;
       const nt = this.type[ni];
 
-      if (selfType === EL.WATR && nt === EL.SALT && Math.random() < 0.12) {
+      if (selfType === EL.WATR && nt === EL.SALT && this.randFloat() < 0.12) {
         this.type[i] = EL.SLTW;
         this.type[ni] = EL.EMPT;
         this.particleCount--;
         return;
       }
-      if (nt === EL.IRON && Math.random() < 0.004) {
+      if (selfType === EL.WATR && nt === EL.ASH && this.randFloat() < 0.14) {
+        this.type[ni] = EL.SOIL;
+        this.type[i] = EL.EMPT;
+        this.particleCount--;
+        return;
+      }
+      if (nt === EL.IRON && this.randFloat() < 0.004) {
         this.type[ni] = EL.BRMT;
       }
-      if (nt === EL.ACID && Math.random() < 0.05) {
+      if (nt === EL.ACID && this.randFloat() < 0.05) {
         this.type[ni] = EL.WATR;
         this.temp[i] += 15;
+      }
+      if (nt === EL.CO2 && this.settings.pressureEnabled && Math.abs(this.airPress[(y >> 2) * this.aw + (x >> 2)]) > 1.3 && this.randFloat() < 0.08) {
+        this.type[ni] = EL.BUBB;
+        this.life[ni] = 160;
       }
     }
   }
 
-  stepAcid(x, y, i) {
+  stepAcid(x, y, i, isVapor = false) {
+    const chance = isVapor ? 0.07 : 0.16;
     for (let d = 0; d < 4; d++) {
       const nx = this.resolveX(x + DX4[d]);
       const ny = y + DY4[d];
@@ -1798,12 +2405,12 @@ export class Simulation {
       const nt = this.type[ni];
       if (nt === EL.EMPT || ELEMENTS[nt].acidResist) continue;
 
-      if (Math.random() < 0.16) {
+      if (this.randFloat() < chance) {
         this.emitEvent('acid', 0.15);
-        this.type[ni] = Math.random() < 0.45 ? EL.H2 : EL.EMPT;
+        this.type[ni] = this.randFloat() < 0.45 ? EL.H2 : EL.EMPT;
         if (this.type[ni] === EL.EMPT) this.particleCount--;
         this.temp[i] += 18;
-        if (Math.random() < 0.45) {
+        if (this.randFloat() < 0.45) {
           this.type[i] = EL.SMKE;
           this.life[i] = 28;
           return;
@@ -1822,6 +2429,74 @@ export class Simulation {
     }
   }
 
+  stepDryIce(x, y, i) {
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (!this.inBounds(nx, ny)) continue;
+      const ni = ny * this.width + nx;
+      this.temp[ni] = Math.max(-95, this.temp[ni] - 12);
+      if (this.type[ni] === EL.WATR && this.randFloat() < 0.08) {
+        if (y > 0 && this.type[(y - 1) * this.width + x] === EL.EMPT) {
+          this.setCell(x, y - 1, EL.CO2);
+        }
+      }
+    }
+  }
+
+  stepLO2(x, y, i) {
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (!this.inBounds(nx, ny)) continue;
+      const ni = ny * this.width + nx;
+      const nt = this.type[ni];
+      this.temp[ni] = Math.max(-195, this.temp[ni] - 15);
+      if (nt === EL.FIRE || nt === EL.PLSM || nt === EL.LAVA) {
+        this.explode(x, y, 9, 1.35, 1900, 0.9);
+        return;
+      }
+    }
+  }
+
+  stepChlorine(x, y, i) {
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (!this.inBounds(nx, ny)) continue;
+      const ni = ny * this.width + nx;
+      const nt = this.type[ni];
+      if (nt === EL.MITE || nt === EL.VIRS) {
+        this.type[ni] = EL.EMPT;
+        this.particleCount--;
+      } else if (nt === EL.PLNT && this.randFloat() < 0.05) {
+        this.type[ni] = EL.ASH;
+      } else if (nt === EL.IRON && this.randFloat() < 0.03) {
+        this.type[ni] = EL.BRMT;
+      } else if (nt === EL.H2 && (this.temp[i] > 180 || this.randFloat() < 0.005)) {
+        this.type[i] = EL.ACVG;
+        this.type[ni] = EL.ACVG;
+        this.temp[i] += 60;
+        return;
+      }
+    }
+  }
+
+  stepAsh(x, y, i) {
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (!this.inBounds(nx, ny)) continue;
+      const ni = ny * this.width + nx;
+      if (this.type[ni] === EL.WATR && this.randFloat() < 0.14) {
+        this.type[i] = EL.SOIL;
+        this.type[ni] = EL.EMPT;
+        this.particleCount--;
+        return;
+      }
+    }
+  }
+
   stepSoap(x, y, i) {
     for (let d = 0; d < 4; d++) {
       const nx = this.resolveX(x + DX4[d]);
@@ -1831,10 +2506,10 @@ export class Simulation {
       const nt = this.type[ni];
       if (nt === EL.VIRS) {
         this.type[ni] = EL.WATR;
-      } else if (nt === EL.OIL && Math.random() < 0.08) {
+      } else if (nt === EL.OIL && this.randFloat() < 0.08) {
         this.type[ni] = EL.BUBB;
         this.life[ni] = 160;
-      } else if (nt === EL.WATR && Math.random() < 0.015) {
+      } else if (nt === EL.WATR && this.randFloat() < 0.015) {
         if (this.inBounds(x, y - 1) && this.type[(y - 1) * this.width + x] === EL.EMPT) {
           this.setCell(x, y - 1, EL.BUBB);
         }
@@ -1876,46 +2551,52 @@ export class Simulation {
   }
 
   stepSeed(x, y, i, bioRate) {
-    if (Math.random() > 0.14 * bioRate) return;
+    if (this.randFloat() > 0.14 * bioRate) return;
+    let onSoil = false;
+    let hasWater = false;
     for (let d = 0; d < 8; d++) {
       const nx = this.resolveX(x + DX8[d]);
       const ny = y + DY8[d];
       if (!this.inBounds(nx, ny)) continue;
       const ni = ny * this.width + nx;
-      if (this.type[ni] === EL.WATR) {
+      const nt = this.type[ni];
+      if (nt === EL.WATR) {
         this.type[ni] = EL.EMPT;
         this.particleCount--;
-        this.type[i] = EL.PLNT;
-        this.life[i] = 16; // Growth energy
-        this.ctype[i] = 0;
-        return;
+        hasWater = true;
+      } else if (nt === EL.SOIL) {
+        onSoil = true;
       }
+    }
+    if (hasWater || onSoil) {
+      this.type[i] = EL.PLNT;
+      this.life[i] = onSoil ? 28 : 16;
+      this.ctype[i] = 0;
     }
   }
 
   stepPlant(x, y, i, bioRate) {
-    // Drink adjacent water to gain growth energy
     for (let d = 0; d < 4; d++) {
       const nx = this.resolveX(x + DX4[d]);
       const ny = y + DY4[d];
       if (!this.inBounds(nx, ny)) continue;
       const ni = ny * this.width + nx;
-      if (this.type[ni] === EL.WATR && this.life[i] < 20) {
+      if (this.type[ni] === EL.WATR && this.life[i] < 24) {
         this.type[ni] = EL.EMPT;
         this.particleCount--;
         this.life[i] += 8;
       }
     }
 
-    if (this.life[i] > 0 && Math.random() < 0.08 * bioRate) {
-      const dx = ((Math.random() * 3) | 0) - 1;
+    if (this.life[i] > 0 && this.randFloat() < 0.08 * bioRate) {
+      const dx = this.randInt(3) - 1;
       const gx = this.resolveX(x + dx);
       const gy = y - 1;
       if (this.inBounds(gx, gy) && this.type[gy * this.width + gx] === EL.EMPT) {
-        const isFlower = this.life[i] <= 2 && Math.random() < 0.45;
+        const isFlower = this.life[i] <= 2 && this.randFloat() < 0.45;
         this.setCell(gx, gy, EL.PLNT, {
           life: isFlower ? 0 : this.life[i] - 1,
-          ctype: isFlower ? 1 + ((Math.random() * 5) | 0) : 0,
+          ctype: isFlower ? 1 + this.randInt(5) : 0,
         });
         this.life[i] = Math.max(0, this.life[i] - 2);
       }
@@ -1923,8 +2604,8 @@ export class Simulation {
   }
 
   stepFungus(x, y, i, bioRate) {
-    if (Math.random() > 0.045 * bioRate) return;
-    const d = (Math.random() * 8) | 0;
+    if (this.randFloat() > 0.045 * bioRate) return;
+    const d = this.randInt(8);
     const nx = this.resolveX(x + DX8[d]);
     const ny = y + DY8[d];
     if (!this.inBounds(nx, ny)) return;
@@ -1932,14 +2613,13 @@ export class Simulation {
     const nt = this.type[ni];
     if (nt === EL.WOOD || nt === EL.PLNT || nt === EL.SEED || nt === EL.FLSH) {
       this.type[ni] = EL.FUNG;
-      this.ctype[ni] = 1 + ((Math.random() * 3) | 0);
-    } else if (nt === EL.EMPT && Math.random() < 0.12) {
+      this.ctype[ni] = 1 + this.randInt(3);
+    } else if (nt === EL.EMPT && this.randFloat() < 0.12) {
       this.setCell(nx, ny, EL.FUNG, { ctype: 1 });
     }
   }
 
   stepMite(x, y, i, bioRate) {
-    // Mites crawl, seek organic food, climb, and multiply
     const dir = (this.ctype[i] & 1) ? 1 : -1;
     let moved = false;
 
@@ -1950,25 +2630,24 @@ export class Simulation {
       const ni = ny * this.width + nx;
       const nt = this.type[ni];
 
-      if (nt === EL.FIRE || nt === EL.ACID || nt === EL.LAVA || nt === EL.LN2) {
+      if (nt === EL.FIRE || nt === EL.ACID || nt === EL.LAVA || nt === EL.LN2 || nt === EL.CLOR) {
         this.type[i] = EL.EMPT;
         this.particleCount--;
         return;
       }
 
       if (nt === EL.WOOD || nt === EL.PLNT || nt === EL.SEED || nt === EL.FUNG || nt === EL.HONY || nt === EL.FLSH) {
-        if (Math.random() < 0.25 * bioRate) {
-          this.type[ni] = Math.random() < 0.3 ? EL.MITE : EL.EMPT;
+        if (this.randFloat() < 0.25 * bioRate) {
+          this.type[ni] = this.randFloat() < 0.3 ? EL.MITE : EL.EMPT;
           if (this.type[ni] === EL.EMPT) this.particleCount--;
           return;
         }
       }
     }
 
-    // Walk or climb
-    if (Math.random() < 0.65) {
+    if (this.randFloat() < 0.65) {
       const nx = this.resolveX(x + dir);
-      const ny = y - (Math.random() < 0.35 ? 1 : 0);
+      const ny = y - (this.randFloat() < 0.35 ? 1 : 0);
       if (this.inBounds(nx, ny) && this.type[ny * this.width + nx] === EL.EMPT) {
         this.swapCells(i, ny * this.width + nx);
         moved = true;
@@ -1983,15 +2662,15 @@ export class Simulation {
   }
 
   stepYeast(x, y, i, bioRate) {
-    if (Math.random() > 0.08 * bioRate) return;
+    if (this.randFloat() > 0.08 * bioRate) return;
     for (let d = 0; d < 4; d++) {
       const nx = this.resolveX(x + DX4[d]);
       const ny = y + DY4[d];
       if (!this.inBounds(nx, ny)) continue;
       const ni = ny * this.width + nx;
       const nt = this.type[ni];
-      if (nt === EL.HONY || (nt === EL.WATR && Math.random() < 0.3)) {
-        this.type[ni] = Math.random() < 0.5 ? EL.YEST : EL.CO2;
+      if (nt === EL.HONY || (nt === EL.WATR && this.randFloat() < 0.3)) {
+        this.type[ni] = (this.rand() & 1) ? EL.YEST : EL.CO2;
         this.temp[i] += 2;
         return;
       }
@@ -2005,8 +2684,8 @@ export class Simulation {
       this.particleCount--;
       return;
     }
-    if (Math.random() > 0.08 * bioRate) return;
-    const d = (Math.random() * 4) | 0;
+    if (this.randFloat() > 0.08 * bioRate) return;
+    const d = this.randInt(4);
     const nx = this.resolveX(x + DX4[d]);
     const ny = y + DY4[d];
     if (!this.inBounds(nx, ny)) return;
@@ -2020,7 +2699,8 @@ export class Simulation {
       nt !== EL.DMND &&
       nt !== EL.GLAS &&
       nt !== EL.VOID &&
-      nt !== EL.CLNE
+      nt !== EL.CLNE &&
+      nt !== EL.VIBR
     ) {
       this.type[ni] = EL.VIRS;
       this.life[ni] = 320;
@@ -2057,7 +2737,20 @@ export class Simulation {
     }
   }
 
-  // --- Serialization (JSON Save / Stamps) ---
+  stepH2(x, y, i) {
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (!this.inBounds(nx, ny)) continue;
+      const ni = ny * this.width + nx;
+      const nt = this.type[ni];
+      if (nt === EL.FIRE || nt === EL.SPRK || nt === EL.PLSM) {
+        this.explode(x, y, 8, 1.15, 1400, 0.8);
+        return;
+      }
+    }
+  }
+
   exportRegion(x0 = 0, y0 = 0, w = this.width, h = this.height) {
     const cells = [];
     for (let y = 0; y < h; y++) {
@@ -2110,6 +2803,7 @@ export class Simulation {
       if (!this.inBounds(px, py)) continue;
       this.setCell(px, py, t, { temp, life, ctype });
     }
+    this.markAllChunks();
     return true;
   }
 }
