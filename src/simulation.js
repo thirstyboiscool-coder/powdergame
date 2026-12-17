@@ -8,6 +8,14 @@ const DY8 = [-1, -1, -1, 0, 0, 1, 1, 1];
 const MAX_RAD_RAYS = 1500;
 const MAX_SHOCKWAVES = 24;
 
+const LIQ_WEIGHT = new Uint8Array(ELEMENTS.length);
+for (let id = 0; id < ELEMENTS.length; id++) {
+  const e = ELEMENTS[id];
+  if (e && e.state === STATE.LIQUID) {
+    LIQ_WEIGHT[id] = Math.max(1, (e.density / 16) | 0);
+  }
+}
+
 export class Simulation {
   constructor(width = 320, height = 200, settings = null) {
     this.settings = settings || {
@@ -80,6 +88,9 @@ export class Simulation {
     this.vy = new Float32Array(this.size);
     this.colorVar = new Uint8Array(this.size);
     this.radCharge = new Uint8Array(this.size);
+    this.liqFall = new Float32Array(this.size);
+    this.liqVx = new Float32Array(this.size);
+    this.liqHead = new Uint16Array(this.size);
     this.updated = new Uint8Array(this.size);
 
     // Preallocated BFS scratch buffers for instant wire propagation
@@ -137,6 +148,9 @@ export class Simulation {
     this.vy.fill(0);
     this.colorVar.fill(0);
     this.radCharge.fill(0);
+    this.liqFall.fill(0);
+    this.liqVx.fill(0);
+    this.liqHead.fill(0);
     this.updated.fill(0);
     this.airVx.fill(0);
     this.airVy.fill(0);
@@ -213,6 +227,9 @@ export class Simulation {
       vy: new Float32Array(this.vy),
       colorVar: new Uint8Array(this.colorVar),
       radCharge: new Uint8Array(this.radCharge),
+      liqFall: new Float32Array(this.liqFall),
+      liqVx: new Float32Array(this.liqVx),
+      liqHead: new Uint16Array(this.liqHead),
     };
   }
 
@@ -235,6 +252,12 @@ export class Simulation {
     this.colorVar.set(snap.colorVar);
     if (snap.radCharge) this.radCharge.set(snap.radCharge);
     else this.radCharge.fill(0);
+    if (snap.liqFall) this.liqFall.set(snap.liqFall);
+    else this.liqFall.fill(0);
+    if (snap.liqVx) this.liqVx.set(snap.liqVx);
+    else this.liqVx.fill(0);
+    if (snap.liqHead) this.liqHead.set(snap.liqHead);
+    else this.liqHead.fill(0);
     this.radCount = 0;
     this.radField.fill(0);
     this.markAllChunks();
@@ -365,6 +388,9 @@ export class Simulation {
       this.ctype[i] = 0;
       this.vx[i] = 0;
       this.vy[i] = 0;
+      this.liqFall[i] = 0;
+      this.liqVx[i] = 0;
+      this.liqHead[i] = 0;
       if (prev !== EL.EMPT) this.particleCount--;
       return true;
     }
@@ -397,6 +423,9 @@ export class Simulation {
     this.vy[i] = opts.vy !== undefined ? opts.vy : 0;
     this.colorVar[i] = this.rand() & 255;
     this.radCharge[i] = opts.radCharge !== undefined ? opts.radCharge : 0;
+    this.liqFall[i] = opts.liqFall !== undefined ? opts.liqFall : 0;
+    this.liqVx[i] = opts.liqVx !== undefined ? opts.liqVx : 0;
+    this.liqHead[i] = 0;
 
     if (opts.life !== undefined) {
       this.life[i] = opts.life;
@@ -476,9 +505,46 @@ export class Simulation {
     this.radCharge[i1] = this.radCharge[i2];
     this.radCharge[i2] = rc;
 
+    const lfFall = this.liqFall[i1];
+    this.liqFall[i1] = this.liqFall[i2];
+    this.liqFall[i2] = lfFall;
+
+    const lVx = this.liqVx[i1];
+    this.liqVx[i1] = this.liqVx[i2];
+    this.liqVx[i2] = lVx;
+
+    const lHd = this.liqHead[i1];
+    this.liqHead[i1] = this.liqHead[i2];
+    this.liqHead[i2] = lHd;
+
     const u = this.updated[i1];
     this.updated[i1] = this.updated[i2];
     this.updated[i2] = u;
+  }
+
+  clearLiquidState(i) {
+    this.liqFall[i] = 0;
+    this.liqVx[i] = 0;
+    this.liqHead[i] = 0;
+  }
+
+  convertCell(i, newType) {
+    const prevEl = ELEMENTS[this.type[i]];
+    const nextEl = ELEMENTS[newType];
+    const wasLiquid = prevEl && prevEl.state === STATE.LIQUID;
+    const isLiquid = nextEl && nextEl.state === STATE.LIQUID;
+    this.type[i] = newType;
+    if (isLiquid) {
+      if (!wasLiquid) {
+        this.liqFall[i] = 0;
+        this.liqVx[i] = 0;
+        this.liqHead[i] = 0;
+      }
+    } else if (wasLiquid) {
+      this.liqFall[i] = 0;
+      this.liqVx[i] = 0;
+      this.liqHead[i] = 0;
+    }
   }
 
   getAirAt(x, y) {
@@ -896,9 +962,9 @@ export class Simulation {
             this.temp[ni] += energy * 1.1;
             if (energy > 0.45) this.radCharge[ni] = Math.min(255, this.radCharge[ni] + ((energy * 12) | 0));
             if (nt === EL.WATR && energy > 1.2 && this.randFloat() < 0.015) {
-              this.type[ni] = EL.HWTR;
+              this.convertCell(ni, EL.HWTR);
             } else if (nt === EL.HWTR && energy > 1.6 && this.randFloat() < 0.01) {
-              this.type[ni] = EL.DEUT;
+              this.convertCell(ni, EL.DEUT);
             } else if (this.randFloat() < 0.018 && ny > 0 && this.type[(ny - 1) * w + nx] === EL.EMPT) {
               this.setCell(nx, ny - 1, this.randFloat() < 0.66 ? EL.H2 : EL.O2);
             }
@@ -1290,32 +1356,32 @@ export class Simulation {
 
     switch (t) {
       case EL.WATR:
-        if (temp < 0) { this.type[i] = EL.ICE; return true; }
-        if (temp > 100) { this.type[i] = EL.STEA; this.life[i] = 0; this.vy[i] = -0.8; return true; }
+        if (temp < 0) { this.convertCell(i, EL.ICE); return true; }
+        if (temp > 100) { this.convertCell(i, EL.STEA); this.life[i] = 0; this.vy[i] = -0.8; return true; }
         break;
       case EL.HWTR:
-        if (temp < 4) { this.type[i] = EL.ICE; return true; }
-        if (temp > 102) { this.type[i] = EL.STEA; this.life[i] = 0; this.vy[i] = -0.8; return true; }
+        if (temp < 4) { this.convertCell(i, EL.ICE); return true; }
+        if (temp > 102) { this.convertCell(i, EL.STEA); this.life[i] = 0; this.vy[i] = -0.8; return true; }
         break;
       case EL.SLTW:
-        if (temp < -12) { this.type[i] = this.randFloat() < 0.75 ? EL.ICE : EL.SALT; return true; }
-        if (temp > 106) { this.type[i] = this.randFloat() < 0.75 ? EL.STEA : EL.SALT; return true; }
+        if (temp < -12) { this.convertCell(i, this.randFloat() < 0.75 ? EL.ICE : EL.SALT); return true; }
+        if (temp > 106) { this.convertCell(i, this.randFloat() < 0.75 ? EL.STEA : EL.SALT); return true; }
         break;
       case EL.ICE:
-        if (temp > 1) { this.type[i] = EL.WATR; return true; }
+        if (temp > 1) { this.convertCell(i, EL.WATR); return true; }
         break;
       case EL.SNOW:
-        if (temp > 0.5) { this.type[i] = EL.WATR; return true; }
+        if (temp > 0.5) { this.convertCell(i, EL.WATR); return true; }
         break;
       case EL.STEA:
-        if (temp < -2 && this.randFloat() < 0.14) { this.type[i] = EL.SNOW; return true; }
-        if (temp < 92 && this.randFloat() < 0.08) { this.type[i] = EL.WATR; return true; }
+        if (temp < -2 && this.randFloat() < 0.14) { this.convertCell(i, EL.SNOW); return true; }
+        if (temp < 92 && this.randFloat() < 0.08) { this.convertCell(i, EL.WATR); return true; }
         break;
       case EL.ACID:
-        if (temp > 115 && this.randFloat() < 0.14) { this.type[i] = EL.ACVG; this.vy[i] = -0.4; return true; }
+        if (temp > 115 && this.randFloat() < 0.14) { this.convertCell(i, EL.ACVG); this.vy[i] = -0.4; return true; }
         break;
       case EL.ACVG:
-        if (temp < 85 && this.randFloat() < 0.1) { this.type[i] = EL.ACID; return true; }
+        if (temp < 85 && this.randFloat() < 0.1) { this.convertCell(i, EL.ACID); return true; }
         break;
       case EL.CO2:
         if (temp < -78 && this.randFloat() < 0.12) { this.type[i] = EL.DRYC; return true; }
@@ -1324,49 +1390,49 @@ export class Simulation {
         if (temp > -78 && this.randFloat() < 0.08) { this.type[i] = EL.CO2; return true; }
         break;
       case EL.O2:
-        if (temp < -183 && this.randFloat() < 0.15) { this.type[i] = EL.LO2; return true; }
+        if (temp < -183 && this.randFloat() < 0.15) { this.convertCell(i, EL.LO2); return true; }
         break;
       case EL.LO2:
-        if (temp > -180 && this.randFloat() < 0.12) { this.type[i] = EL.O2; return true; }
+        if (temp > -180 && this.randFloat() < 0.12) { this.convertCell(i, EL.O2); return true; }
         break;
       case EL.GAS:
-        if (temp < -160 && this.randFloat() < 0.1) { this.type[i] = EL.OIL; return true; }
+        if (temp < -160 && this.randFloat() < 0.1) { this.convertCell(i, EL.OIL); return true; }
         if (temp > 420) { this.explode(x, y, 5, 0.75, 1300, 0.85); return true; }
         break;
       case EL.LAVA:
-        if (temp < 680) { this.type[i] = this.randFloat() < 0.15 ? EL.BGLA : EL.STNE; return true; }
+        if (temp < 680) { this.convertCell(i, this.randFloat() < 0.15 ? EL.BGLA : EL.STNE); return true; }
         break;
       case EL.STNE:
-        if (temp > 1200) { this.type[i] = EL.LAVA; return true; }
+        if (temp > 1200) { this.convertCell(i, EL.LAVA); return true; }
         break;
       case EL.SAND:
         if (temp > 1550) { this.type[i] = EL.GLAS; return true; }
         break;
       case EL.GLAS:
       case EL.BGLA:
-        if (temp > 1650) { this.type[i] = EL.LAVA; return true; }
+        if (temp > 1650) { this.convertCell(i, EL.LAVA); return true; }
         break;
       case EL.SALT:
-        if (temp > 801) { this.type[i] = EL.LAVA; return true; }
+        if (temp > 801) { this.convertCell(i, EL.LAVA); return true; }
         break;
       case EL.METL:
       case EL.IRON:
       case EL.BRMT:
-        if (temp > 1450) { this.type[i] = EL.LAVA; return true; }
+        if (temp > 1450) { this.convertCell(i, EL.LAVA); return true; }
         break;
       case EL.COPP:
-        if (temp > 1085) { this.type[i] = EL.LAVA; return true; }
+        if (temp > 1085) { this.convertCell(i, EL.LAVA); return true; }
         break;
       case EL.GOLD:
-        if (temp > 1064) { this.type[i] = EL.LAVA; return true; }
+        if (temp > 1064) { this.convertCell(i, EL.LAVA); return true; }
         break;
       case EL.MERC:
-        if (temp < -39) { this.type[i] = EL.METL; return true; }
-        if (temp > 357) { this.type[i] = EL.GAS; return true; }
+        if (temp < -39) { this.convertCell(i, EL.METL); return true; }
+        if (temp > 357) { this.convertCell(i, EL.GAS); return true; }
         break;
       case EL.LN2:
         if (temp > -190 && this.randFloat() < 0.08) {
-          this.type[i] = EL.STEA;
+          this.convertCell(i, EL.STEA);
           this.temp[i] = -80;
           this.life[i] = 45;
           return true;
@@ -1412,7 +1478,7 @@ export class Simulation {
             this.emitRadiationBurst(x, y, 14, 1.8, 75);
             return true;
           }
-          this.type[i] = EL.LAVA;
+          this.convertCell(i, EL.LAVA);
           this.temp[i] = 2850;
           if (y > 0 && this.type[(y - 1) * this.width + x] === EL.EMPT) {
             this.setCell(x, y - 1, EL.FIRE, { temp: 2600, life: 45 });
@@ -1424,7 +1490,7 @@ export class Simulation {
       case EL.PLUT:
       case EL.ENRC:
         if (temp > 1150) {
-          this.type[i] = EL.NUKW;
+          this.convertCell(i, EL.NUKW);
           this.temp[i] = Math.max(this.temp[i], 350);
           this.radCharge[i] = 180;
           return true;
@@ -1505,6 +1571,10 @@ export class Simulation {
 
     if (!this.hasActiveChunks && this.particleCount === 0) {
       return;
+    }
+
+    if (this.settings.gravityMode !== 'zero' && this.hasActiveChunks) {
+      this.updateLiquidHead();
     }
 
     this.updated.fill(0);
@@ -1781,11 +1851,14 @@ export class Simulation {
   handleOutOfBounds(i) {
     if (this.settings.edgeMode === 'void') {
       this.type[i] = EL.EMPT;
+      this.clearLiquidState(i);
       this.particleCount--;
       return true;
     }
     this.vx[i] = 0;
     this.vy[i] = 0;
+    this.liqFall[i] = 0;
+    this.liqVx[i] = 0;
     return false;
   }
 
@@ -1894,71 +1967,363 @@ export class Simulation {
     }
   }
 
-  moveLiquid(x, y, i, el) {
-    const dirY = this.settings.gravityMode === 'up' ? -1 : 1;
-    const ny = y + dirY;
+  updateLiquidHead() {
+    const w = this.width;
+    const h = this.height;
+    const type = this.type;
+    const liqHead = this.liqHead;
+    if (this.settings.gravityMode === 'up') {
+      for (let x = 0; x < w; x++) {
+        let head = 0;
+        for (let y = h - 1; y >= 0; y--) {
+          const i = y * w + x;
+          const wt = LIQ_WEIGHT[type[i]];
+          if (wt > 0) {
+            head = head + wt > 65535 ? 65535 : head + wt;
+            liqHead[i] = head;
+          } else {
+            head = 0;
+            liqHead[i] = 0;
+          }
+        }
+      }
+    } else {
+      for (let x = 0; x < w; x++) {
+        let head = 0;
+        for (let y = 0; y < h; y++) {
+          const i = y * w + x;
+          const wt = LIQ_WEIGHT[type[i]];
+          if (wt > 0) {
+            head = head + wt > 65535 ? 65535 : head + wt;
+            liqHead[i] = head;
+          } else {
+            head = 0;
+            liqHead[i] = 0;
+          }
+        }
+      }
+    }
+  }
 
-    if (this.settings.gravityMode === 'zero') {
-      const dx = this.randInt(3) - 1;
-      const dy = this.randInt(3) - 1;
+  _canLiquidPass(targetIdx, el) {
+    const t = this.type[targetIdx];
+    if (t === EL.EMPT) return 1;
+    const tEl = ELEMENTS[t];
+    if (tEl.state === STATE.GAS) return 1;
+    if (tEl.state === STATE.LIQUID && tEl.density < el.density) return 2;
+    return 0;
+  }
+
+  moveLiquid(x, y, i, el) {
+    const w = this.width;
+    const h = this.height;
+    const gMode = this.settings.gravityMode;
+
+    if (gMode === 'zero') {
+      let lvx = this.liqVx[i];
+      let lvy = this.liqFall[i];
+      let dx = 0;
+      let dy = 0;
+      if (Math.abs(lvx) > 0.15 || Math.abs(lvy) > 0.15) {
+        dx = Math.abs(lvx) > 0.15 ? Math.sign(lvx) : 0;
+        dy = Math.abs(lvy) > 0.15 ? Math.sign(lvy) : 0;
+        this.liqVx[i] = lvx * 0.94;
+        this.liqFall[i] = lvy * 0.94;
+      } else if (this.randFloat() < 0.45) {
+        dx = this.randInt(3) - 1;
+        dy = this.randInt(3) - 1;
+      } else {
+        return;
+      }
+      if (dx === 0 && dy === 0) return;
       const nx = this.resolveX(x + dx);
       const zy = y + dy;
-      if (nx >= 0 && nx < this.width && zy >= 0 && zy < this.height && this.type[zy * this.width + nx] === EL.EMPT) {
-        this.swapCells(i, zy * this.width + nx);
+      if (nx < 0 || nx >= w || zy < 0 || zy >= h) {
+        if (this.handleOutOfBounds(i)) return;
+        this.liqVx[i] = -lvx * 0.4;
+        this.liqFall[i] = -lvy * 0.4;
+        return;
+      }
+      const ni = zy * w + nx;
+      const pass = this._canLiquidPass(ni, el);
+      if (pass === 1 || (pass === 2 && this.randFloat() < 0.5)) {
+        this.swapCells(i, ni);
         this.markChunk(nx, zy);
+        this.updated[ni] = 1;
+      } else {
+        this.liqVx[i] = -lvx * 0.3;
+        this.liqFall[i] = -lvy * 0.3;
       }
       return;
     }
 
-    if (ny >= 0 && ny < this.height) {
-      const downIdx = ny * this.width + x;
-      const downEl = ELEMENTS[this.type[downIdx]];
-      if (
-        this.type[downIdx] === EL.EMPT ||
-        downEl.state === STATE.GAS ||
-        (downEl.state === STATE.LIQUID && downEl.density < el.density && this.randFloat() < 0.7)
-      ) {
-        this.swapCells(i, downIdx);
-        this.markChunk(x, ny);
-        return;
-      }
+    const dirY = gMode === 'up' ? -1 : 1;
+    const ny = y + dirY;
 
-      const d1 = (this.rand() & 1) ? 1 : -1;
-      for (let k = 0; k < 2; k++) {
-        const dx = k === 0 ? d1 : -d1;
-        const nx = this.resolveX(x + dx);
-        if (nx < 0 || nx >= this.width) continue;
-        const diagIdx = ny * this.width + nx;
-        const diagEl = ELEMENTS[this.type[diagIdx]];
-        if (this.type[diagIdx] === EL.EMPT || diagEl.state === STATE.GAS || (diagEl.state === STATE.LIQUID && diagEl.density < el.density)) {
-          this.swapCells(i, diagIdx);
-          this.markChunk(nx, ny);
+    let visc = el.viscosity ?? 0.1;
+    if (el.id === EL.LAVA) {
+      const t = this.temp[i];
+      if (t < 950) visc = Math.min(0.93, visc + (950 - t) * 0.0004);
+      else if (t > 1600) visc = Math.max(0.55, visc - 0.15);
+    } else if (el.id === EL.HONY) {
+      const t = this.temp[i];
+      if (t < 15) visc = Math.min(0.94, visc + 0.05);
+      else if (t > 50) visc = Math.max(0.70, visc - 0.16);
+    }
+
+    if (visc > 0.15 && this.randFloat() < visc * 0.85) {
+      // Viscous wake fix: keep chunk awake if creeping or unsettled so slow fluids settle completely
+      let unsettled = this.liqFall[i] > 0.1 || Math.abs(this.liqVx[i]) > 0.15;
+      if (!unsettled && ny >= 0 && ny < h) {
+        if (this._canLiquidPass(ny * w + x, el)) unsettled = true;
+        else {
+          const lx = this.resolveX(x - 1);
+          const rx = this.resolveX(x + 1);
+          if ((lx >= 0 && lx < w && (this._canLiquidPass(ny * w + lx, el) || this._canLiquidPass(y * w + lx, el))) ||
+              (rx >= 0 && rx < w && (this._canLiquidPass(ny * w + rx, el) || this._canLiquidPass(y * w + rx, el)))) {
+            unsettled = true;
+          }
+        }
+      }
+      if (unsettled) this.markChunk(x, y);
+      return;
+    }
+
+    const grav = Math.max(0.2, this.settings.gravityStrength ?? 1.0);
+    const term = el.termSpeed || 4;
+
+    // 1. Accelerating vertical fall
+    if (ny >= 0 && ny < h) {
+      const firstPass = this._canLiquidPass(ny * w + x, el);
+      if (firstPass) {
+        const acc = (0.35 + (1 - visc) * 0.35) * grav;
+        let fall = Math.min(term, Math.max(1, this.liqFall[i] + acc));
+        const steps = fall | 0;
+        let curIdx = i;
+        let curY = y;
+        let movedDown = false;
+
+        for (let s = 0; s < steps; s++) {
+          const ty = curY + dirY;
+          if (ty < 0 || ty >= h) {
+            if (this.handleOutOfBounds(curIdx)) return;
+            this.liqFall[curIdx] = 0;
+            break;
+          }
+          const ti = ty * w + x;
+          const pass = this._canLiquidPass(ti, el);
+          if (pass === 1) {
+            this.swapCells(curIdx, ti);
+            curIdx = ti;
+            curY = ty;
+            movedDown = true;
+            this.markChunk(x, curY);
+          } else if (pass === 2) {
+            const tEl = ELEMENTS[this.type[ti]];
+            const sinkProb = Math.min(0.96, 0.45 + ((el.density - tEl.density) / el.density) * 0.55) * (1 - visc * 0.45);
+            if (this.randFloat() < sinkProb) {
+              this.swapCells(curIdx, ti);
+              curIdx = ti;
+              curY = ty;
+              movedDown = true;
+              fall *= 0.65;
+              this.markChunk(x, curY);
+            } else {
+              this.liqFall[curIdx] = 0;
+              break;
+            }
+          } else {
+            const tEl = ELEMENTS[this.type[ti]];
+            if (this.type[curIdx] === EL.NITR && tEl.state === STATE.SOLID && fall >= 3.2) {
+              this.explode(x, curY, 11, 1.45, 1700, 0.7);
+              return;
+            }
+            if (fall >= 1.8 && Math.abs(this.liqVx[curIdx]) < 0.4) {
+              this.liqVx[curIdx] = ((this.rand() & 1) ? 1 : -1) * Math.min(2.2, fall * 0.45 * (1 - visc * 0.6));
+            }
+            this.liqFall[curIdx] = 0;
+            break;
+          }
+        }
+
+        if (movedDown) {
+          this.liqFall[curIdx] = fall;
+          // Parabolic arc: carry active horizontal jet momentum while falling
+          const jx = this.liqVx[curIdx];
+          if (Math.abs(jx) > 0.35) {
+            const jDir = jx > 0 ? 1 : -1;
+            const jxNext = this.resolveX(x + jDir);
+            if (jxNext >= 0 && jxNext < w) {
+              const ji = curY * w + jxNext;
+              if (this._canLiquidPass(ji, el) === 1) {
+                this.swapCells(curIdx, ji);
+                curIdx = ji;
+                this.markChunk(jxNext, curY);
+              }
+            }
+            this.liqVx[curIdx] = jx * 0.94;
+          }
+          this.updated[curIdx] = 1;
           return;
         }
+      } else {
+        const bEl = ELEMENTS[this.type[ny * w + x]];
+        const prevFall = this.liqFall[i];
+        if (this.type[i] === EL.NITR && bEl.state === STATE.SOLID && prevFall >= 3.2) {
+          this.explode(x, y, 11, 1.45, 1700, 0.7);
+          return;
+        }
+        if (prevFall >= 1.8 && Math.abs(this.liqVx[i]) < 0.4) {
+          this.liqVx[i] = ((this.rand() & 1) ? 1 : -1) * Math.min(2.2, prevFall * 0.45 * (1 - visc * 0.6));
+        }
+        this.liqFall[i] = 0;
       }
     } else if (this.handleOutOfBounds(i)) {
       return;
     }
 
-    const disp = el.dispersion || 3;
-    const dir = (this.rand() & 1) ? 1 : -1;
+    // 2. Horizontal jet momentum with decay
+    if (Math.abs(this.liqVx[i]) > 0.25) {
+      const jDir = this.liqVx[i] > 0 ? 1 : -1;
+      const jSteps = Math.min(5, Math.max(1, Math.round(Math.abs(this.liqVx[i]))));
+      let curIdx = i;
+      let curX = x;
+      let movedH = false;
+
+      for (let s = 0; s < jSteps; s++) {
+        const nx = this.resolveX(curX + jDir);
+        if (nx < 0 || nx >= w) {
+          this.liqVx[curIdx] = 0;
+          break;
+        }
+        const ni = y * w + nx;
+        const pass = this._canLiquidPass(ni, el);
+        if (pass === 1 || (pass === 2 && this.randFloat() < 0.65)) {
+          this.swapCells(curIdx, ni);
+          curIdx = ni;
+          curX = nx;
+          movedH = true;
+          this.markChunk(curX, y);
+        } else {
+          this.liqVx[curIdx] = 0;
+          break;
+        }
+      }
+
+      const decayed = this.liqVx[curIdx] * Math.max(0.4, 0.86 - visc * 0.22);
+      this.liqVx[curIdx] = Math.abs(decayed) < 0.15 ? 0 : decayed;
+      if (movedH) {
+        this.updated[curIdx] = 1;
+        return;
+      }
+    }
+
+    const d1 = (this.rand() & 1) ? 1 : -1;
+
+    // 3. Hydrostatic pressure lateral spouts (deeper tank holes shoot farther)
+    const head = this.liqHead[i];
+    if (head > 2) {
+      const jet = Math.min(4.5, Math.sqrt(head) * 0.42 * (1 - visc * 0.7));
+      if (jet >= 0.45) {
+        for (let k = 0; k < 2; k++) {
+          const dir = k === 0 ? d1 : -d1;
+          const nx = this.resolveX(x + dir);
+          if (nx < 0 || nx >= w) continue;
+          const ni = y * w + nx;
+          const pass = this._canLiquidPass(ni, el);
+          if (pass === 1 || (pass === 2 && this.randFloat() < 0.6)) {
+            this.liqVx[i] = dir * jet;
+            this.swapCells(i, ni);
+            this.markChunk(nx, y);
+            this.updated[ni] = 1;
+            return;
+          }
+        }
+      }
+    }
+
+    // 4. Diagonal drop
+    if (ny >= 0 && ny < h) {
+      for (let k = 0; k < 2; k++) {
+        const dx = k === 0 ? d1 : -d1;
+        const nx = this.resolveX(x + dx);
+        if (nx < 0 || nx >= w) continue;
+        const diagIdx = ny * w + nx;
+        const pass = this._canLiquidPass(diagIdx, el);
+        if (pass === 1 || (pass === 2 && this.randFloat() < 0.75)) {
+          this.swapCells(i, diagIdx);
+          this.markChunk(nx, ny);
+          this.updated[diagIdx] = 1;
+          return;
+        }
+      }
+    }
+
+    // 5. Surface leveling scan (finds lower openings across surface row) + lateral spread
+    const disp = el.dispersion || 4;
+    const scanMax = Math.min(12, Math.max(2, Math.round(disp * 1.8 * (1 - visc * 0.5))));
+    let dropDir = 0;
+    let bestDropDist = 999;
+
+    if (ny >= 0 && ny < h) {
+      for (let k = 0; k < 2; k++) {
+        const dir = k === 0 ? d1 : -d1;
+        for (let s = 1; s <= scanMax; s++) {
+          const sx = this.resolveX(x + dir * s);
+          if (sx < 0 || sx >= w) break;
+          const si = y * w + sx;
+          const sType = this.type[si];
+          const pass = this._canLiquidPass(si, el);
+          if (pass) {
+            if (this._canLiquidPass(ny * w + sx, el)) {
+              if (s < bestDropDist) {
+                bestDropDist = s;
+                dropDir = dir;
+              }
+              break;
+            }
+          } else if (sType === el.id) {
+            // Continue scanning across same-liquid surface to find a lower edge
+            if (this._canLiquidPass(ny * w + sx, el)) {
+              if (s < bestDropDist) {
+                bestDropDist = s;
+                dropDir = dir;
+              }
+              break;
+            }
+          } else {
+            break;
+          }
+        }
+      }
+    }
+
+    const dir = dropDir !== 0 ? dropDir : d1;
     let bestIdx = -1;
     let bestX = x;
     for (let s = 1; s <= disp; s++) {
       const nx = this.resolveX(x + dir * s);
-      if (nx < 0 || nx >= this.width) break;
-      const si = y * this.width + nx;
-      const sEl = ELEMENTS[this.type[si]];
-      if (this.type[si] === EL.EMPT || sEl.state === STATE.GAS || (sEl.state === STATE.LIQUID && sEl.density < el.density && this.randFloat() < 0.45)) {
+      if (nx < 0 || nx >= w) break;
+      const si = y * w + nx;
+      const pass = this._canLiquidPass(si, el);
+      if (pass === 1 || (pass === 2 && this.randFloat() < 0.45)) {
         bestIdx = si;
         bestX = nx;
       } else {
         break;
       }
     }
+
     if (bestIdx !== -1) {
       this.swapCells(i, bestIdx);
       this.markChunk(bestX, y);
+      this.updated[bestIdx] = 1;
+    } else if (dropDir !== 0) {
+      // Blocked by same liquid on the way to a drop-off: swap with adjacent same-liquid or nudge
+      const adjX = this.resolveX(x + dropDir);
+      if (adjX >= 0 && adjX < w && this.type[y * w + adjX] === el.id) {
+        this.markChunk(adjX, y);
+      }
     }
   }
 
@@ -2158,7 +2523,7 @@ export class Simulation {
         return;
       }
       if (nt === EL.WATR && this.randFloat() < 0.02) {
-        this.type[ni] = EL.HWTR;
+        this.convertCell(ni, EL.HWTR);
       }
     }
   }
@@ -2815,14 +3180,14 @@ export class Simulation {
       const ni = ny * this.width + nx;
       const nt = this.type[ni];
       if (nt === EL.WATR || nt === EL.SLTW || nt === EL.HWTR) {
-        this.type[i] = EL.STNE;
+        this.convertCell(i, EL.STNE);
         this.temp[i] = 350;
-        this.type[ni] = EL.STEA;
+        this.convertCell(ni, EL.STEA);
         this.temp[ni] = 140;
         return;
       }
       if (nt === EL.ICE || nt === EL.SNOW) {
-        this.type[ni] = EL.WATR;
+        this.convertCell(ni, EL.WATR);
         this.temp[i] -= 180;
       }
       if (this.temp[i] > 2000 && (nt === EL.METL || nt === EL.IRON || nt === EL.STNE)) {
@@ -2840,14 +3205,14 @@ export class Simulation {
       const nt = this.type[ni];
 
       if (selfType === EL.WATR && nt === EL.SALT && this.randFloat() < 0.12) {
-        this.type[i] = EL.SLTW;
+        this.convertCell(i, EL.SLTW);
         this.type[ni] = EL.EMPT;
         this.particleCount--;
         return;
       }
       if (selfType === EL.WATR && nt === EL.ASH && this.randFloat() < 0.14) {
         this.type[ni] = EL.SOIL;
-        this.type[i] = EL.EMPT;
+        this.convertCell(i, EL.EMPT);
         this.particleCount--;
         return;
       }
@@ -2855,7 +3220,7 @@ export class Simulation {
         this.type[ni] = EL.BRMT;
       }
       if (nt === EL.ACID && this.randFloat() < 0.05) {
-        this.type[ni] = EL.WATR;
+        this.convertCell(ni, EL.WATR);
         this.temp[i] += 15;
       }
       if (nt === EL.CO2 && this.settings.pressureEnabled && Math.abs(this.airPress[(y >> 2) * this.aw + (x >> 2)]) > 1.3 && this.randFloat() < 0.08) {
@@ -2968,7 +3333,7 @@ export class Simulation {
       const ni = ny * this.width + nx;
       if (this.type[ni] === EL.WATR && this.randFloat() < 0.14) {
         this.type[i] = EL.SOIL;
-        this.type[ni] = EL.EMPT;
+        this.convertCell(ni, EL.EMPT);
         this.particleCount--;
         return;
       }
@@ -2983,9 +3348,9 @@ export class Simulation {
       const ni = ny * this.width + nx;
       const nt = this.type[ni];
       if (nt === EL.VIRS) {
-        this.type[ni] = EL.WATR;
+        this.convertCell(ni, EL.WATR);
       } else if (nt === EL.OIL && this.randFloat() < 0.08) {
-        this.type[ni] = EL.BUBB;
+        this.convertCell(ni, EL.BUBB);
         this.life[ni] = 160;
       } else if (nt === EL.WATR && this.randFloat() < 0.015) {
         if (this.inBounds(x, y - 1) && this.type[(y - 1) * this.width + x] === EL.EMPT) {

@@ -166,10 +166,10 @@ test('radiation induces radioactivity (radCharge) and material transmutations (S
   for (let x = 18; x <= 32; x++) sim2.setCell(x, 26, EL.WALL);
   for (let y = 10; y <= 25; y++) {
     sim2.setCell(20, y, EL.SAND);
-    sim2.setCell(30, y, EL.WATR);
+    for (let wx = 27; wx <= 31; wx++) sim2.setCell(wx, y, EL.WATR);
   }
   for (let k = 0; k < 200; k++) {
-    sim2.spawnRadiationRay(15, 12 + (k % 12), 2.2, 40, 3.0, 0.0);
+    sim2.spawnRadiationRay(15, 14 + (k % 12), 2.2, 40, 3.0, 0.0);
     if (k % 5 === 0) sim2.step();
   }
   let hasGlas = false;
@@ -240,6 +240,7 @@ test('billowy cohesive gases: H2/SMKE rise, CO2/CLOR sink, gases mix and undergo
 test('gas phase transitions trigger reliably at target temperatures', () => {
   const sim = new Simulation(24, 24);
   sim.settings.ambientTemp = -220;
+  sim.temp.fill(-220);
   for (let x = 2; x <= 6; x++) sim.setCell(x, 12, EL.CO2, { temp: -120 });
   for (let x = 10; x <= 14; x++) sim.setCell(x, 12, EL.O2, { temp: -215 });
   for (let x = 16; x <= 20; x++) sim.setCell(x, 12, EL.GAS, { temp: -195 });
@@ -360,4 +361,165 @@ test('Vibranium detonation spawns bouncing rainbow cascade rays and shockwaves',
   }
   assert.ok(hasRainbowRay, 'Vibranium detonation must emit bouncing rainbow cascade rays');
   assert.ok(sim.swCount > 0, 'Vibranium detonation must spawn a rainbow shockwave');
+});
+
+test('all 14 liquids have viscosity/termSpeed and Honey/Lava settle completely without freezing', () => {
+  const liquids = ELEMENTS.filter((e) => e && e.state === STATE.LIQUID);
+  assert.equal(liquids.length, 14, 'Expected exactly 14 liquid elements');
+  for (const l of liquids) {
+    assert.ok(typeof l.viscosity === 'number' && l.viscosity > 0 && l.viscosity < 1, `${l.code} viscosity invalid`);
+    assert.ok(typeof l.termSpeed === 'number' && l.termSpeed >= 1, `${l.code} termSpeed invalid`);
+  }
+
+  const sim = new Simulation(90, 60);
+  // Floor
+  for (let x = 0; x < 90; x++) sim.setCell(x, 55, EL.WALL);
+  // 3 lanes: WATR at x=15, OIL at x=45, HONY at x=75
+  for (let y = 10; y < 22; y++) {
+    sim.setCell(15, y, EL.WATR);
+    sim.setCell(45, y, EL.OIL);
+    sim.setCell(75, y, EL.HONY);
+  }
+  for (let t = 0; t < 18; t++) sim.step();
+  let watrBottom = 0, honyBottom = 0;
+  for (let x = 0; x < 30; x++) if (sim.type[54 * 90 + x] === EL.WATR) watrBottom++;
+  for (let x = 60; x < 90; x++) if (sim.type[54 * 90 + x] === EL.HONY) honyBottom++;
+  assert.ok(watrBottom >= honyBottom, 'Water must reach and spread on floor faster than Honey');
+
+  // Viscous wake fix: Honey must not freeze mid-air after 220 ticks
+  for (let t = 0; t < 220; t++) sim.step();
+  let honyFloating = 0;
+  for (let y = 0; y < 50; y++) {
+    for (let x = 60; x < 90; x++) {
+      if (sim.type[y * 90 + x] === EL.HONY) honyFloating++;
+    }
+  }
+  assert.equal(honyFloating, 0, 'Honey must settle completely to the floor without freezing mid-flow');
+});
+
+test('accelerating liquid fall and hydrostatic pressure spouts (deeper tank shoots farther)', () => {
+  // Accelerating fall
+  const fallSim = new Simulation(30, 50);
+  fallSim.setCell(15, 2, EL.WATR);
+  for (let t = 0; t < 6; t++) fallSim.step();
+  let watrY = -1;
+  for (let y = 0; y < 50; y++) if (fallSim.type[y * 30 + 15] === EL.WATR) watrY = y;
+  assert.ok(watrY > 2 + 6, `Water should accelerate beyond 1 cell/tick (got y=${watrY} after 6 ticks)`);
+
+  // Hydrostatic spout comparison: Deep tank vs Shallow tank
+  function measureSpoutReach(fillHeight) {
+    const s = new Simulation(120, 80);
+    for (let x = 0; x < 120; x++) s.setCell(x, 75, EL.WALL);
+    for (let y = 10; y < 75; y++) {
+      s.setCell(10, y, EL.WALL);
+      if (y < 60 || y > 62) s.setCell(24, y, EL.WALL); // 3-cell hole at y=60..62
+    }
+    const topY = Math.max(10, 62 - fillHeight);
+    for (let y = topY; y <= 62; y++) {
+      for (let x = 11; x < 24; x++) s.setCell(x, y, EL.WATR);
+    }
+    for (let t = 0; t < 30; t++) s.step();
+    let maxX = 24;
+    for (let y = 55; y < 75; y++) {
+      for (let x = 25; x < 120; x++) {
+        if (s.type[y * 120 + x] === EL.WATR && x > maxX) maxX = x;
+      }
+    }
+    return maxX - 24;
+  }
+
+  const deepReach = measureSpoutReach(48);
+  const shallowReach = measureSpoutReach(4);
+  assert.ok(deepReach > shallowReach + 5, `Deep tank spout (${deepReach}) should shoot farther than shallow tank (${shallowReach})`);
+});
+
+test('surface leveling, density layering, up-gravity ceiling leveling, and zero-G drift', () => {
+  // Surface leveling
+  const lvl = new Simulation(50, 40);
+  for (let x = 5; x <= 40; x++) lvl.setCell(x, 35, EL.WALL);
+  for (let y = 10; y <= 35; y++) {
+    lvl.setCell(5, y, EL.WALL);
+    lvl.setCell(40, y, EL.WALL);
+  }
+  for (let y = 20; y < 35; y++) {
+    for (let x = 6; x <= 14; x++) lvl.setCell(x, y, EL.WATR);
+  }
+  for (let t = 0; t < 80; t++) lvl.step();
+  let rightSideWatr = 0;
+  for (let y = 25; y < 35; y++) {
+    for (let x = 28; x < 40; x++) if (lvl.type[y * 50 + x] === EL.WATR) rightSideWatr++;
+  }
+  assert.ok(rightSideWatr >= 15, 'Water must level across the basin instead of piling like powder');
+
+  // Density layering: MERC sinks below WATR, OIL floats on top
+  const dens = new Simulation(30, 40);
+  for (let x = 8; x <= 20; x++) dens.setCell(x, 35, EL.WALL);
+  for (let y = 10; y <= 35; y++) {
+    dens.setCell(8, y, EL.WALL);
+    dens.setCell(20, y, EL.WALL);
+  }
+  for (let x = 9; x < 20; x++) {
+    for (let y = 15; y < 19; y++) dens.setCell(x, y, EL.MERC);
+    for (let y = 19; y < 24; y++) dens.setCell(x, y, EL.WATR);
+    for (let y = 24; y < 28; y++) dens.setCell(x, y, EL.OIL);
+  }
+  for (let t = 0; t < 90; t++) dens.step();
+  let sumOilY = 0, cntOil = 0, sumWatrY = 0, cntWatr = 0, sumMercY = 0, cntMerc = 0;
+  for (let y = 0; y < 35; y++) {
+    for (let x = 9; x < 20; x++) {
+      const t = dens.type[y * 30 + x];
+      if (t === EL.OIL) { sumOilY += y; cntOil++; }
+      else if (t === EL.WATR) { sumWatrY += y; cntWatr++; }
+      else if (t === EL.MERC) { sumMercY += y; cntMerc++; }
+    }
+  }
+  assert.ok(cntOil > 0 && cntWatr > 0 && cntMerc > 0);
+  assert.ok(sumOilY / cntOil < sumWatrY / cntWatr, 'Oil must float above Water');
+  assert.ok(sumWatrY / cntWatr < sumMercY / cntMerc, 'Mercury must sink below Water');
+
+  // Up-gravity ceiling leveling
+  const upSim = new Simulation(40, 30);
+  upSim.settings.gravityMode = 'up';
+  for (let x = 15; x <= 24; x++) upSim.setCell(x, 20, EL.WATR);
+  for (let t = 0; t < 40; t++) upSim.step();
+  let ceilingCount = 0;
+  for (let x = 0; x < 40; x++) if (upSim.type[x] === EL.WATR) ceilingCount++;
+  assert.ok(ceilingCount >= 5, 'Up-gravity must lift and level liquid along the ceiling');
+
+  // Zero-G drift with wrap edge
+  const zSim = new Simulation(30, 30);
+  zSim.settings.gravityMode = 'zero';
+  zSim.settings.edgeMode = 'wrap';
+  zSim.setCell(0, 15, EL.WATR, { liqVx: -1.5 });
+  for (let t = 0; t < 10; t++) zSim.step();
+  assert.equal(zSim.particleCount, 1, 'Zero-G wrap mode must preserve wrapped liquid particle');
+});
+
+test('flow-state integrity across clear, undo, setCell, void OOB, and conversions', () => {
+  const sim = new Simulation(30, 30);
+  sim.setCell(10, 10, EL.WATR, { liqVx: 2.5, liqFall: 3.0 });
+  sim.pushUndo();
+  sim.setCell(10, 10, EL.EMPT);
+  assert.equal(sim.liqVx[10 * 30 + 10], 0, 'Erasing cell must clear liqVx');
+  assert.equal(sim.liqFall[10 * 30 + 10], 0, 'Erasing cell must clear liqFall');
+
+  assert.ok(sim.undo(), 'Undo should succeed');
+  assert.equal(sim.type[10 * 30 + 10], EL.WATR);
+  assert.equal(sim.liqVx[10 * 30 + 10], 2.5, 'Undo must restore liqVx');
+
+  // Liquid-to-liquid conversion preserves flow state
+  sim.convertCell(10 * 30 + 10, EL.HWTR);
+  assert.equal(sim.liqVx[10 * 30 + 10], 2.5, 'Liquid-to-liquid conversion must preserve liqVx');
+
+  // Non-liquid-to-liquid conversion resets flow state
+  sim.setCell(12, 12, EL.ICE);
+  sim.liqVx[12 * 30 + 12] = 4.0;
+  sim.convertCell(12 * 30 + 12, EL.WATR);
+  assert.equal(sim.liqVx[12 * 30 + 12], 0, 'Non-liquid-to-liquid conversion must reset liqVx');
+
+  // Clear resets everything
+  sim.clear();
+  assert.equal(sim.liqVx[10 * 30 + 10], 0);
+  assert.equal(sim.liqFall[10 * 30 + 10], 0);
+  assert.equal(sim.liqHead[10 * 30 + 10], 0);
 });
