@@ -1,4 +1,4 @@
-import { EL, ELEMENTS, STATE } from './elements.js?v=5.6';
+import { EL, ELEMENTS, STATE } from './elements.js?v=5.7';
 
 const DX4 = [0, 1, 0, -1];
 const DY4 = [-1, 0, 1, 0];
@@ -78,6 +78,7 @@ export class Simulation {
     this.vx = new Float32Array(this.size);
     this.vy = new Float32Array(this.size);
     this.colorVar = new Uint8Array(this.size);
+    this.radCharge = new Uint8Array(this.size);
     this.updated = new Uint8Array(this.size);
 
     // Preallocated BFS scratch buffers for instant wire propagation
@@ -124,6 +125,7 @@ export class Simulation {
     this.vx.fill(0);
     this.vy.fill(0);
     this.colorVar.fill(0);
+    this.radCharge.fill(0);
     this.updated.fill(0);
     this.airVx.fill(0);
     this.airVy.fill(0);
@@ -198,6 +200,7 @@ export class Simulation {
       vx: new Float32Array(this.vx),
       vy: new Float32Array(this.vy),
       colorVar: new Uint8Array(this.colorVar),
+      radCharge: new Uint8Array(this.radCharge),
     };
   }
 
@@ -218,6 +221,8 @@ export class Simulation {
     this.vx.set(snap.vx);
     this.vy.set(snap.vy);
     this.colorVar.set(snap.colorVar);
+    if (snap.radCharge) this.radCharge.set(snap.radCharge);
+    else this.radCharge.fill(0);
     this.radCount = 0;
     this.radField.fill(0);
     this.markAllChunks();
@@ -343,6 +348,7 @@ export class Simulation {
     this.vx[i] = opts.vx !== undefined ? opts.vx : 0;
     this.vy[i] = opts.vy !== undefined ? opts.vy : 0;
     this.colorVar[i] = this.rand() & 255;
+    this.radCharge[i] = opts.radCharge !== undefined ? opts.radCharge : 0;
 
     if (opts.life !== undefined) {
       this.life[i] = opts.life;
@@ -417,6 +423,10 @@ export class Simulation {
     const cv = this.colorVar[i1];
     this.colorVar[i1] = this.colorVar[i2];
     this.colorVar[i2] = cv;
+
+    const rc = this.radCharge[i1];
+    this.radCharge[i1] = this.radCharge[i2];
+    this.radCharge[i2] = rc;
 
     const u = this.updated[i1];
     this.updated[i1] = this.updated[i2];
@@ -729,7 +739,7 @@ export class Simulation {
 
           // 1. VIBRANIUM: Nearly perfect bounce + absorbs vibrational charge!
           if (nt === EL.VIBR) {
-            this.life[ni] = Math.min(1000, this.life[ni] + ((22 * energy) | 0));
+            this.life[ni] = Math.min(1000, this.life[ni] + Math.max(1, (7 * energy) | 0));
             const prevX = Math.max(0, Math.min(w - 1, curX));
             const prevY = Math.max(0, Math.min(h - 1, curY));
             const hitX = this.type[prevY * w + nx] !== EL.EMPT;
@@ -746,9 +756,16 @@ export class Simulation {
             break;
           }
 
-          // 2. Reflectors (DMND, GOLD, WALL, METL, IRON, COPP): bounce or attenuate
+          // 2. Reflectors (DMND, GOLD, WALL, METL, IRON, COPP): bounce or attenuate + induce radioactivity
           if (nt === EL.DMND || nt === EL.GOLD || nt === EL.WALL || nt === EL.METL || nt === EL.IRON || nt === EL.COPP) {
             const bounceChance = nt === EL.DMND ? 0.88 : nt === EL.GOLD ? 0.82 : nt === EL.WALL ? 0.65 : 0.55;
+            if (nt !== EL.DMND && nt !== EL.WALL && energy > 0.45) {
+              this.radCharge[ni] = Math.min(255, this.radCharge[ni] + ((energy * 14) | 0));
+              if (nt === EL.GOLD && this.radCharge[ni] > 180 && energy > 1.7 && this.randFloat() < 0.03) {
+                this.type[ni] = EL.RADM;
+                this.radCharge[ni] = 0;
+              }
+            }
             if (this.randFloat() < bounceChance) {
               const prevX = Math.max(0, Math.min(w - 1, curX));
               const prevY = Math.max(0, Math.min(h - 1, curY));
@@ -761,7 +778,7 @@ export class Simulation {
               bounced = true;
               break;
             } else {
-              this.temp[ni] += energy * 2.5;
+              this.temp[ni] += energy * 2.0;
               energy *= 0.35;
               if (energy <= 0.15) {
                 terminated = true;
@@ -769,30 +786,30 @@ export class Simulation {
               }
             }
           } else if (nt === EL.PLUT) {
-            // 3. Fissile / Fusion interactions (Criticality!)
-            this.temp[ni] += energy * 4.5;
-            this.life[ni] = Math.min(200, this.life[ni] + ((7 * energy) | 0));
-            if (this.life[ni] >= 46) {
+            // 3. Fissile / Fusion interactions (Gradual Criticality!)
+            this.temp[ni] += energy * 2.8;
+            this.life[ni] = Math.min(250, this.life[ni] + Math.max(1, (4 * energy) | 0));
+            if (this.life[ni] >= 95) {
               this.triggerCriticality(nx, ny);
               terminated = true;
               break;
             }
-            if (this.randFloat() < 0.18) {
-              this.spawnRadiationRay(nx, ny, energy * 0.9, 65);
+            if (this.randFloat() < 0.12) {
+              this.spawnRadiationRay(nx, ny, energy * 0.92, 70);
             }
             energy *= 0.78;
           } else if (nt === EL.URAN) {
-            this.temp[ni] += energy * 3.0;
-            this.life[ni] = Math.min(200, this.life[ni] + ((3 * energy) | 0));
-            if (this.life[ni] >= 45 && this.randFloat() < 0.12) {
+            this.temp[ni] += energy * 2.0;
+            this.life[ni] = Math.min(250, this.life[ni] + Math.max(1, (1.5 * energy) | 0));
+            if (this.life[ni] >= 120 && this.randFloat() < 0.04) {
               this.type[ni] = EL.PLUT; // Breeds U -> Pu!
-              this.life[ni] = 10;
+              this.life[ni] = 15;
             }
             energy *= 0.75;
           } else if (nt === EL.DEUT) {
-            this.temp[ni] += energy * 5.5;
-            this.life[ni] = Math.min(200, this.life[ni] + ((6 * energy) | 0));
-            if (this.life[ni] >= 36 && this.temp[ni] > 110) {
+            this.temp[ni] += energy * 3.8;
+            this.life[ni] = Math.min(250, this.life[ni] + Math.max(1, (3.0 * energy) | 0));
+            if (this.life[ni] >= 105 && this.temp[ni] > 180) {
               this.blueFlash = Math.max(this.blueFlash, 0.85);
               this.flashX = nx;
               this.flashY = ny;
@@ -803,28 +820,51 @@ export class Simulation {
             }
             energy *= 0.84;
           } else if (nt === EL.WATR || nt === EL.HWTR || nt === EL.SLTW) {
-            this.temp[ni] += energy * 1.4;
-            if (this.randFloat() < 0.025 && ny > 0 && this.type[(ny - 1) * w + nx] === EL.EMPT) {
+            this.temp[ni] += energy * 1.1;
+            if (energy > 0.45) this.radCharge[ni] = Math.min(255, this.radCharge[ni] + ((energy * 12) | 0));
+            if (nt === EL.WATR && energy > 1.2 && this.randFloat() < 0.015) {
+              this.type[ni] = EL.HWTR;
+            } else if (nt === EL.HWTR && energy > 1.6 && this.randFloat() < 0.01) {
+              this.type[ni] = EL.DEUT;
+            } else if (this.randFloat() < 0.018 && ny > 0 && this.type[(ny - 1) * w + nx] === EL.EMPT) {
               this.setCell(nx, ny - 1, this.randFloat() < 0.66 ? EL.H2 : EL.O2);
             }
             energy *= nt === EL.HWTR ? 0.72 : 0.8;
           } else if (nt === EL.GLAS || nt === EL.BGLA) {
             this.ctype[ni] = 1; // Irradiated green Uranium glass
+            if (energy > 0.5) this.radCharge[ni] = Math.min(255, this.radCharge[ni] + ((energy * 10) | 0));
             energy *= 0.88;
+          } else if (nt === EL.SAND) {
+            this.temp[ni] += energy * 2.4;
+            if (energy > 0.45) this.radCharge[ni] = Math.min(255, this.radCharge[ni] + ((energy * 16) | 0));
+            if ((energy > 1.6 || this.temp[ni] > 250) && this.randFloat() < 0.18) {
+              this.type[ni] = EL.GLAS; // Trinitite green vitrification
+              this.ctype[ni] = 1;
+            }
+            energy *= 0.82;
+          } else if (nt === EL.COAL) {
+            this.temp[ni] += energy * 2.2;
+            if (energy > 0.45) this.radCharge[ni] = Math.min(255, this.radCharge[ni] + ((energy * 18) | 0));
+            if (energy > 1.8 && this.radCharge[ni] > 120 && this.randFloat() < 0.04) {
+              this.type[ni] = EL.DMND;
+              this.radCharge[ni] = 0;
+            }
+            energy *= 0.78;
           } else if (nt === EL.SEED || nt === EL.PLNT) {
-            if (this.randFloat() < 0.08) {
+            if (energy > 0.45) this.radCharge[ni] = Math.min(255, this.radCharge[ni] + ((energy * 14) | 0));
+            if (this.randFloat() < 0.06) {
               if (nt === EL.SEED) {
                 this.type[ni] = this.randFloat() < 0.5 ? EL.FUNG : EL.PLNT;
                 this.life[ni] = 18;
                 this.ctype[ni] = 1 + this.randInt(5);
               } else {
                 this.ctype[ni] = 1 + this.randInt(5);
-                if (energy > 1.8 && this.randFloat() < 0.25) this.type[ni] = EL.VIRS;
+                if (energy > 1.8 && this.randFloat() < 0.2) this.type[ni] = EL.VIRS;
               }
             }
             energy *= 0.86;
           } else if (nt === EL.MITE) {
-            if (this.randFloat() < 0.1) {
+            if (this.randFloat() < 0.08) {
               this.type[ni] = EL.VIRS;
               this.life[ni] = 280;
             }
@@ -837,10 +877,22 @@ export class Simulation {
             this.type[ni] = EL.SPRK;
             this.life[ni] = 4;
             energy *= 0.7;
+          } else if ((nt === EL.OIL || nt === EL.GAS) && energy > 1.9 && this.randFloat() < 0.08) {
+            this.type[ni] = EL.FIRE;
+            this.life[ni] = 40;
+            this.temp[ni] = 950;
+            energy *= 0.65;
+          } else if ((nt === EL.NITR || nt === EL.C4 || nt === EL.GUNP) && energy > 2.1 && this.radCharge[ni] > 140 && this.randFloat() < 0.12) {
+            this.explode(nx, ny, nt === EL.C4 ? 14 : 9, 1.5, 1600, 0.7);
+            terminated = true;
+            break;
           } else {
-            // Penetrates stone/sand/wood/gas while attenuating by radShield
+            // Penetrates stone/wood/soil/gas while inducing temporary radioactivity
             const shield = ELEMENTS[nt].radShield ?? 0.2;
             this.temp[ni] += energy * 0.9;
+            if (nt !== EL.VOID && nt !== EL.RADM && energy > 0.45) {
+              this.radCharge[ni] = Math.min(255, this.radCharge[ni] + ((energy * 16) | 0));
+            }
             energy *= (1 - shield * 0.45);
           }
         }
@@ -1455,22 +1507,32 @@ export class Simulation {
               continue;
             }
 
-            // Radioactive emitters & criticality cooldown
+            // Induced radioactivity decay & secondary emission on irradiated matter
+            if (this.radCharge[i] > 0) {
+              if (this.randFloat() < 0.004 * (this.radCharge[i] / 255)) {
+                this.spawnRadiationRay(x, y, 0.65, 45);
+              }
+              if ((this.tickCount % 6) === 0) {
+                this.radCharge[i]--;
+              }
+              this.markChunk(x, y);
+            }
+
+            // Radioactive emitters & criticality cooldown (calmer, controllable buildup)
             if (t === EL.RADM) {
-              if (this.randFloat() < 0.22) this.spawnRadiationRay(x, y, 1.8, 70);
-              this.temp[i] = Math.min(180, this.temp[i] + 0.08);
+              if (this.randFloat() < 0.045) this.spawnRadiationRay(x, y, 1.45, 65);
+              this.temp[i] = Math.min(180, this.temp[i] + 0.04);
               this.markChunk(x, y);
             } else if (t === EL.PLUT) {
-              // Sub-critical PLUT cools its criticality counter slowly; high density + reflectors push it past threshold!
-              if (this.life[i] > 0 && (this.tickCount & 1)) this.life[i]--;
-              if (this.randFloat() < 0.1) this.spawnRadiationRay(x, y, 1.35, 80);
-              if (this.randFloat() < 0.008) this.temp[i] += 12;
+              if (this.life[i] > 0 && (this.tickCount % 6) === 0) this.life[i]--;
+              if (this.randFloat() < 0.032) this.spawnRadiationRay(x, y, 1.2, 75);
+              if (this.randFloat() < 0.004) this.temp[i] += 8;
               this.markChunk(x, y);
             } else if (t === EL.URAN) {
-              if (this.life[i] > 0 && (this.tickCount & 3) === 0) this.life[i]--;
-              if (this.randFloat() < 0.035) this.spawnRadiationRay(x, y, 0.9, 65);
-              if (this.randFloat() < 0.012) {
-                this.temp[i] += 8;
+              if (this.life[i] > 0 && (this.tickCount & 1)) this.life[i]--;
+              if (this.randFloat() < 0.008) this.spawnRadiationRay(x, y, 0.85, 60);
+              if (this.randFloat() < 0.003) {
+                this.temp[i] += 6;
                 const d = this.randInt(8);
                 const nx = this.resolveX(x + DX8[d]);
                 const ny = y + DY8[d];
@@ -1480,7 +1542,7 @@ export class Simulation {
               }
               this.markChunk(x, y);
             } else if (t === EL.DEUT) {
-              if (this.life[i] > 0 && (this.tickCount & 1)) this.life[i]--;
+              if (this.life[i] > 0) this.life[i]--;
               this.markChunk(x, y);
             }
 
@@ -1861,6 +1923,7 @@ export class Simulation {
       this.temp[i] -= absorbed * 0.5;
     }
 
+    const halfTick = (this.tickCount & 1) === 0;
     for (let d = 0; d < 4; d++) {
       const nx = this.resolveX(x + DX4[d]);
       const ny = y + DY4[d];
@@ -1868,13 +1931,16 @@ export class Simulation {
       const ni = ny * this.width + nx;
       const nt = this.type[ni];
 
-      if (nt === EL.PLUT) this.life[i] = Math.min(1000, this.life[i] + 5);
-      else if (nt === EL.RADM) this.life[i] = Math.min(1000, this.life[i] + 7);
-      else if (nt === EL.DEUT) this.life[i] = Math.min(1000, this.life[i] + 3);
-      else if (nt === EL.URAN) this.life[i] = Math.min(1000, this.life[i] + 2);
-      else if (nt === EL.FIRE || nt === EL.LAVA || nt === EL.PLSM) {
-        this.life[i] = Math.min(1000, this.life[i] + 4);
-      } else if (nt === EL.VIBR) {
+      if (halfTick) {
+        if (nt === EL.PLUT) this.life[i] = Math.min(1000, this.life[i] + 1);
+        else if (nt === EL.RADM) this.life[i] = Math.min(1000, this.life[i] + 2);
+        else if (nt === EL.DEUT) this.life[i] = Math.min(1000, this.life[i] + 1);
+        else if (nt === EL.URAN) this.life[i] = Math.min(1000, this.life[i] + 1);
+        else if (nt === EL.FIRE || nt === EL.LAVA || nt === EL.PLSM) {
+          this.life[i] = Math.min(1000, this.life[i] + 2);
+        }
+      }
+      if (nt === EL.VIBR) {
         const diff = this.life[ni] - this.life[i];
         if (diff > 4) {
           const share = diff >> 2;
@@ -1884,7 +1950,7 @@ export class Simulation {
       }
     }
 
-    if (this.life[i] >= 500) {
+    if (this.life[i] >= 650) {
       this.detonateVibranium(x, y);
     }
   }
@@ -2182,7 +2248,7 @@ export class Simulation {
 
   stepNeutron(x, y, i) {
     this.life[i]--;
-    if (this.randFloat() < 0.35) this.spawnRadiationRay(x, y, 1.4, 55);
+    if (this.randFloat() < 0.1) this.spawnRadiationRay(x, y, 1.3, 55);
     if (this.life[i] <= 0) {
       this.type[i] = EL.EMPT;
       this.particleCount--;
@@ -2206,7 +2272,13 @@ export class Simulation {
     const nt = this.type[ni];
 
     if (nt === EL.PLUT) {
-      this.triggerCriticality(nx, ny);
+      this.life[ni] = Math.min(250, this.life[ni] + 55);
+      this.temp[ni] += 90;
+      if (this.life[ni] >= 135) {
+        this.triggerCriticality(nx, ny);
+      } else {
+        this.emitRadiationBurst(nx, ny, 4, 1.4, 65);
+      }
       return;
     }
 
@@ -2386,7 +2458,7 @@ export class Simulation {
   stepPlasma(x, y, i) {
     this.life[i]--;
     this.temp[i] = Math.max(this.temp[i], 3800);
-    if (this.randFloat() < 0.15) this.spawnRadiationRay(x, y, 0.9, 45);
+    if (this.randFloat() < 0.04) this.spawnRadiationRay(x, y, 0.85, 45);
     for (let d = 0; d < 4; d++) {
       const nx = this.resolveX(x + DX4[d]);
       const ny = y + DY4[d];

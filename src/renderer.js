@@ -1,4 +1,4 @@
-import { EL, ELEMENTS, STATE } from './elements.js?v=5.6';
+import { EL, ELEMENTS, STATE } from './elements.js?v=5.7';
 
 export const VIEW_MODES = [
   { id: 0, name: 'Fancy', short: 'FNC', desc: 'Billowy clouds, fire glow, Cherenkov shimmer, and thermal tint' },
@@ -395,12 +395,21 @@ export class Renderer {
           else if (p < -0.2) b += Math.min(140, -p * 20);
         }
 
-        if (showRad && mode !== 9) {
-          const rv = radField[ai];
-          if (rv > 0.15) {
-            const boost = Math.min(140, rv * 12);
-            g += boost;
-            b += boost * 0.4;
+        if (showRad) {
+          const rc = sim.radCharge ? sim.radCharge[i] : 0;
+          if (rc > 0) {
+            const cBoost = (rc / 255) * 115;
+            r += cBoost * 0.2;
+            g += cBoost;
+            b += cBoost * 0.35;
+          }
+          if (mode !== 9) {
+            const rv = radField[ai];
+            if (rv > 0.15) {
+              const boost = Math.min(140, rv * 12);
+              g += boost;
+              b += boost * 0.4;
+            }
           }
         }
 

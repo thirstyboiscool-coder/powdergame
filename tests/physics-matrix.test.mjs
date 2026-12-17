@@ -81,14 +81,19 @@ test('small Vibranium Demon Core with PLUT goes critical with blueFlash while la
 
   let sawBlueFlash = false;
   let maxPeakField = 0;
-  for (let step = 0; step < 160; step++) {
+  let firstFlashStep = -1;
+  for (let step = 0; step < 420; step++) {
     smallSim.step();
-    if (smallSim.blueFlash > 0.25) sawBlueFlash = true;
+    if (smallSim.blueFlash > 0.25) {
+      if (!sawBlueFlash) firstFlashStep = step;
+      sawBlueFlash = true;
+    }
     const radHere = smallSim.getRadAt(cx, cy);
     if (radHere > maxPeakField) maxPeakField = radHere;
   }
   assert.ok(sawBlueFlash, 'Tight Vibranium-reflected Plutonium core must trigger iconic Cherenkov blueFlash');
-  assert.ok(maxPeakField > 2.0, `Expected strong trapped radiation field, got ${maxPeakField}`);
+  assert.ok(firstFlashStep >= 8, `Criticality should build gradually rather than instantaneously (step=${firstFlashStep})`);
+  assert.ok(maxPeakField > 1.0, `Expected strong trapped radiation field, got ${maxPeakField}`);
 
   // 2. Large spacious Vibranium box with sparse separated Plutonium grains
   const largeSim = new Simulation(140, 100);
@@ -129,7 +134,7 @@ test('Vibranium bomb self-detonates from pure internal radioactive charge withou
   let initialVibr = 0;
   for (let i = 0; i < sim.size; i++) if (sim.type[i] === EL.VIBR) initialVibr++;
 
-  for (let s = 0; s < 180; s++) {
+  for (let s = 0; s < 450; s++) {
     sim.step();
     let curVibr = 0;
     let hasBlast = false;
@@ -143,6 +148,37 @@ test('Vibranium bomb self-detonates from pure internal radioactive charge withou
     }
   }
   assert.ok(detonated, 'Vibranium bomb packed with RADM/PLUT must self-detonate cleanly without ignition');
+});
+
+test('radiation induces radioactivity (radCharge) and material transmutations (SAND -> GLAS, WATR -> HWTR)', () => {
+  const sim = new Simulation(60, 40);
+  // Stone block struck by high-energy radiation becomes irradiated (radCharge > 0)
+  for (let y = 16; y <= 24; y++) sim.setCell(30, y, EL.STNE);
+  for (let r = 0; r < 10; r++) {
+    sim.spawnRadiationRay(20, 20, 2.5, 40, 3.0, 0.0);
+  }
+  for (let i = 0; i < 6; i++) sim.step();
+  assert.ok(sim.radCharge[sim.idx(30, 20)] > 0, 'Stone struck by radiation must acquire induced radCharge');
+
+  // Intense radiation vitrifies Sand into green trinitite Glass and enriches Water into Heavy Water
+  const sim2 = new Simulation(50, 40);
+  for (let x = 18; x <= 32; x++) sim2.setCell(x, 26, EL.WALL);
+  for (let y = 10; y <= 25; y++) {
+    sim2.setCell(20, y, EL.SAND);
+    sim2.setCell(30, y, EL.WATR);
+  }
+  for (let k = 0; k < 200; k++) {
+    sim2.spawnRadiationRay(15, 12 + (k % 12), 2.2, 40, 3.0, 0.0);
+    if (k % 5 === 0) sim2.step();
+  }
+  let hasGlas = false;
+  let hasHwtr = false;
+  for (let i = 0; i < sim2.size; i++) {
+    if (sim2.type[i] === EL.GLAS) hasGlas = true;
+    if (sim2.type[i] === EL.HWTR) hasHwtr = true;
+  }
+  assert.ok(hasGlas, 'Intense radiation should vitrify Sand into green trinitite Glass');
+  assert.ok(hasHwtr, 'High-energy radiation should enrich some Water into Heavy Water');
 });
 
 test('billowy cohesive gases: H2/SMKE rise, CO2/CLOR sink, gases mix and undergo phase transitions', () => {

@@ -1,4 +1,4 @@
-import { EL, ELEMENTS, STATE } from './elements.js?v=5.6';
+import { EL, ELEMENTS, STATE } from './elements.js?v=5.7';
 
 export const BRUSH_SHAPES = ['circle', 'square', 'diamond', 'spray'];
 

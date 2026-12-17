@@ -1,16 +1,16 @@
-import { SoundEngine } from './audio.js?v=5.6';
-import { CATEGORIES, EL, ELEMENTS } from './elements.js?v=5.6';
-import { PRESETS } from './presets.js?v=5.6';
-import { Renderer } from './renderer.js?v=5.6';
+import { SoundEngine } from './audio.js?v=5.7';
+import { CATEGORIES, EL, ELEMENTS } from './elements.js?v=5.7';
+import { PRESETS } from './presets.js?v=5.7';
+import { Renderer } from './renderer.js?v=5.7';
 import {
   GRAVITY_MODES,
   RESOLUTION_PRESETS,
   formatTemp,
   loadSettings,
   saveSettings,
-} from './settings.js?v=5.6';
-import { Simulation } from './simulation.js?v=5.6';
-import { BRUSH_SHAPES, drawFilledRect, drawLineStroke, floodFill, paintBrush } from './tools.js?v=5.6';
+} from './settings.js?v=5.7';
+import { Simulation } from './simulation.js?v=5.7';
+import { BRUSH_SHAPES, drawFilledRect, drawLineStroke, floodFill, paintBrush } from './tools.js?v=5.7';
 import {
   bindSettingsDialog,
   installDialogFallbacks,
@@ -24,7 +24,7 @@ import {
   saveFavorites,
   saveStamps,
   syncSliderValue,
-} from './ui.js?v=5.6';
+} from './ui.js?v=5.7';
 
 const SHAPE_LABELS = {
   circle: '● Circle',
