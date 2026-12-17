@@ -1,4 +1,4 @@
-import { EL, ELEMENTS, STATE } from './elements.js';
+import { EL, ELEMENTS, STATE } from './elements.js?v=5.5';
 
 export const VIEW_MODES = [
   { id: 0, name: 'Fancy', short: 'FNC', desc: 'Billowy clouds, fire glow, Cherenkov shimmer, and thermal tint' },

@@ -1,4 +1,4 @@
-import { EL, ELEMENTS, STATE } from './elements.js';
+import { EL, ELEMENTS, STATE } from './elements.js?v=5.5';
 
 const DX4 = [0, 1, 0, -1];
 const DY4 = [-1, 0, 1, 0];
