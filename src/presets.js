@@ -1,5 +1,5 @@
-import { EL } from './elements.js?v=5.7';
-import { drawFilledRect, drawLineStroke, paintBrush } from './tools.js?v=5.7';
+import { EL } from './elements.js?v=5.8';
+import { drawFilledRect, drawLineStroke, paintBrush } from './tools.js?v=5.8';
 
 export const PRESETS = [
   {
@@ -128,6 +128,35 @@ export const PRESETS = [
       paintBrush(sim, 260, 62, 4, 'spray', EL.PHOT);
 
       drawFilledRect(sim, 16, h - 16, w - 16, h - 10, EL.STNE);
+    },
+  },
+  {
+    id: 'nuclear_power',
+    name: 'Nuclear Power & Enrichment Lab',
+    description: 'RTG nuclear batteries powering circuits, Control Rods stabilizing Enriched Core & Helium cooling, and ENRC-enriched C4 chamber.',
+    build(sim) {
+      sim.clear();
+      const w = sim.width;
+      const h = sim.height;
+
+      // Left: Controlled RTG Nuclear Power Plant
+      drawFilledRect(sim, 22, 46, 128, 128, EL.WALL);
+      drawFilledRect(sim, 27, 51, 123, 123, EL.EMPT);
+      drawFilledRect(sim, 46, 86, 62, 118, EL.ENRC);
+      drawFilledRect(sim, 63, 72, 67, 118, EL.CTRL); // Control rod stabilizer
+      drawFilledRect(sim, 68, 86, 84, 118, EL.AMRC);
+      drawFilledRect(sim, 85, 86, 92, 118, EL.RTG);  // Radioisotope Thermoelectric Generator
+      drawLineStroke(sim, 93, 98, 148, 98, 1, 'circle', EL.WIRE);
+      drawFilledRect(sim, 146, 92, 158, 104, EL.LAMP);
+      paintBrush(sim, 64, 62, 7, 'circle', EL.HELI); // Helium reactor coolant
+
+      // Right: Enriched C4 vs D-T Fusion Chamber
+      drawFilledRect(sim, 184, 52, w - 26, 134, EL.STNE);
+      drawFilledRect(sim, 190, 58, w - 32, 128, EL.EMPT);
+      drawFilledRect(sim, 210, 106, 228, 126, EL.C4);
+      drawFilledRect(sim, 212, 98, 226, 105, EL.ENRC); // Enriches C4!
+      drawFilledRect(sim, 255, 112, 274, 126, EL.DEUT);
+      paintBrush(sim, 265, 96, 6, 'circle', EL.TRIT);
     },
   },
   {

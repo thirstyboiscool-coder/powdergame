@@ -7,12 +7,12 @@ import { floodFill } from '../src/tools.js';
 import { DEFAULT_SETTINGS } from '../src/settings.js';
 import { VIEW_MODES } from '../src/renderer.js';
 
-test('88 elements across 10 categories including dedicated Nuclear category', () => {
+test('95 elements across 10 categories including dedicated Nuclear category and 60 FPS lock', () => {
   const categoryIds = new Set(CATEGORIES.map((c) => c.id));
   assert.ok(categoryIds.has('nuclear'), 'Dedicated nuclear category must exist');
   assert.ok(categoryIds.has('explosives'), 'Explosives category must exist');
   assert.equal(CATEGORIES.length, 10);
-  assert.equal(ELEMENTS.length, 88);
+  assert.equal(ELEMENTS.length, 95);
 
   const seenCodes = new Set();
   ELEMENTS.forEach((el, idx) => {
@@ -30,9 +30,10 @@ test('88 elements across 10 categories including dedicated Nuclear category', ()
     assert.ok(items.length >= 6, `Category ${cat.id} only has ${items.length} elements`);
   }
 
-  // Nuclear view mode and default radiation invisibility
+  // Nuclear view mode, default radiation invisibility, and 60 FPS lock
   assert.equal(DEFAULT_SETTINGS.radiationEnabled, true);
   assert.equal(DEFAULT_SETTINGS.showRadiation, false);
+  assert.equal(DEFAULT_SETTINGS.fpsLock, true);
   assert.ok(VIEW_MODES.some((v) => v.id === 9 && /Nuclear/i.test(v.name)));
 });
 
@@ -270,8 +271,8 @@ test('ash + water becomes fertile Soil and sprouts seeds faster; all presets exe
   }
   assert.ok(hasSoil, 'Ash + Water should mix into fertile Soil');
 
-  // Verify every preset including the 3 new Nuclear / Criticality / Gas presets builds & steps cleanly
-  assert.ok(PRESETS.length >= 9, `Expected >= 9 presets, got ${PRESETS.length}`);
+  // Verify every preset including the Nuclear Power & Enrichment Lab builds & steps cleanly
+  assert.ok(PRESETS.length >= 10, `Expected >= 10 presets, got ${PRESETS.length}`);
   for (const preset of PRESETS) {
     const psim = new Simulation(320, 200);
     preset.build(psim);
@@ -291,4 +292,72 @@ test('undo, flood fill, and region export/import preserve particle integrity', (
   assert.equal(sim.particleCount, 0);
   assert.ok(sim.redo());
   assert.equal(sim.particleCount, count);
+});
+
+test('RTG generates electrical sparks, CTRL absorbs neutrons, DEUT+TRIT fuses to HELI, and ENRC enriches C4', () => {
+  // 1. RTG + AMRC -> SPRK on WIRE
+  const rtgSim = new Simulation(30, 20);
+  rtgSim.setCell(10, 10, EL.AMRC);
+  rtgSim.setCell(11, 10, EL.RTG);
+  for (let x = 12; x <= 18; x++) rtgSim.setCell(x, 10, EL.WIRE);
+  let sawSpark = false;
+  for (let t = 0; t < 30; t++) {
+    rtgSim.step();
+    for (let x = 12; x <= 18; x++) {
+      if (rtgSim.type[rtgSim.idx(x, 10)] === EL.SPRK) sawSpark = true;
+    }
+  }
+  assert.ok(sawSpark, 'RTG powered by Americium should generate electrical SPRK on adjacent WIRE');
+
+  // 2. CTRL absorbs neutrons and cools PLUT
+  const ctrlSim = new Simulation(30, 20);
+  ctrlSim.setCell(15, 10, EL.CTRL);
+  ctrlSim.setCell(16, 10, EL.PLUT, { life: 80 });
+  ctrlSim.setCell(12, 10, EL.NEUT, { vx: 2.0, vy: 0 });
+  for (let t = 0; t < 8; t++) ctrlSim.step();
+  assert.ok(ctrlSim.life[ctrlSim.idx(16, 10)] < 75, 'CTRL rod should cool PLUT criticality counter');
+
+  // 3. DEUT + TRIT -> HELI + blueFlash
+  const dtSim = new Simulation(40, 30);
+  dtSim.setCell(20, 15, EL.DEUT, { temp: 150 });
+  dtSim.setCell(21, 15, EL.TRIT, { temp: 150 });
+  dtSim.step();
+  let hasHeli = false;
+  for (let i = 0; i < dtSim.size; i++) if (dtSim.type[i] === EL.HELI) hasHeli = true;
+  assert.ok(hasHeli && dtSim.blueFlash > 0.5, 'DEUT + TRIT fusion must produce Helium-4 and blueFlash');
+
+  // 4. ENRC-enriched C4 produces a larger blast than plain C4
+  const plainSim = new Simulation(70, 50);
+  for (let y = 10; y <= 40; y++) for (let x = 10; x <= 60; x++) plainSim.setCell(x, y, EL.STNE);
+  plainSim.setCell(35, 25, EL.C4, { temp: 300 });
+  plainSim.step();
+  let plainDestroyed = 0;
+  for (let y = 10; y <= 40; y++) for (let x = 10; x <= 60; x++) if (plainSim.type[plainSim.idx(x, y)] !== EL.STNE) plainDestroyed++;
+
+  const enrSim = new Simulation(70, 50);
+  for (let y = 10; y <= 40; y++) for (let x = 10; x <= 60; x++) enrSim.setCell(x, y, EL.STNE);
+  enrSim.setCell(35, 25, EL.C4, { temp: 300, radCharge: 180 });
+  enrSim.step();
+  let enrDestroyed = 0;
+  for (let y = 10; y <= 40; y++) for (let x = 10; x <= 60; x++) if (enrSim.type[enrSim.idx(x, y)] !== EL.STNE) enrDestroyed++;
+
+  assert.ok(enrDestroyed > plainDestroyed * 1.6, `Enriched C4 should destroy far more stone (${enrDestroyed} vs ${plainDestroyed})`);
+  assert.ok(enrSim.swCount > 0, 'Enriched explosion should spawn an expanding shockwave');
+});
+
+test('Vibranium detonation spawns bouncing rainbow cascade rays and shockwaves', () => {
+  const sim = new Simulation(80, 60);
+  for (let x = 28; x <= 52; x++) {
+    sim.setCell(x, 18, EL.VIBR, { life: 200 });
+    sim.setCell(x, 42, EL.VIBR, { life: 200 });
+  }
+  sim.setCell(40, 30, EL.VIBR, { life: 660 });
+  sim.step();
+
+  let hasRainbowRay = false;
+  for (let r = 0; r < sim.radCount; r++) {
+    if (sim.radColor[r] > 0) hasRainbowRay = true;
+  }
+  assert.ok(hasRainbowRay, 'Vibranium detonation must emit bouncing rainbow cascade rays');
+  assert.ok(sim.swCount > 0, 'Vibranium detonation must spawn a rainbow shockwave');
 });

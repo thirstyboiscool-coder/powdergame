@@ -1,5 +1,5 @@
-import { CATEGORIES, ELEMENTS, STATE } from './elements.js?v=5.7';
-import { VIEW_MODES } from './renderer.js?v=5.7';
+import { CATEGORIES, ELEMENTS, STATE } from './elements.js?v=5.8';
+import { VIEW_MODES } from './renderer.js?v=5.8';
 import {
   EDGE_MODES,
   GRAVITY_MODES,
@@ -7,7 +7,7 @@ import {
   formatTemp,
   resetSettings,
   saveSettings,
-} from './settings.js?v=5.7';
+} from './settings.js?v=5.8';
 
 const FAV_KEY = 'powderforge_favorites_v1';
 const STAMPS_KEY = 'powderforge_stamps_v1';
@@ -345,6 +345,7 @@ export function bindSettingsDialog(dialog, settings, callbacks) {
     dialog.querySelector('#set-show-cursor').checked = Boolean(settings.showCursor);
     dialog.querySelector('#set-show-hud').checked = Boolean(settings.showHud);
     dialog.querySelector('#set-show-debug').checked = Boolean(settings.showDebug);
+    dialog.querySelector('#set-fps-lock').checked = settings.fpsLock !== false;
 
     dialog.querySelector('#set-wheel-action').value = settings.wheelAction;
     dialog.querySelector('#set-right-click').value = settings.rightClickMode;
@@ -409,6 +410,7 @@ export function bindSettingsDialog(dialog, settings, callbacks) {
   bindControl('#set-show-cursor', 'showCursor', Boolean);
   bindControl('#set-show-hud', 'showHud', Boolean);
   bindControl('#set-show-debug', 'showDebug', Boolean);
+  bindControl('#set-fps-lock', 'fpsLock', Boolean);
 
   bindControl('#set-wheel-action', 'wheelAction', String);
   bindControl('#set-right-click', 'rightClickMode', String);

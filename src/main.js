@@ -1,16 +1,16 @@
-import { SoundEngine } from './audio.js?v=5.7';
-import { CATEGORIES, EL, ELEMENTS } from './elements.js?v=5.7';
-import { PRESETS } from './presets.js?v=5.7';
-import { Renderer } from './renderer.js?v=5.7';
+import { SoundEngine } from './audio.js?v=5.8';
+import { CATEGORIES, EL, ELEMENTS } from './elements.js?v=5.8';
+import { PRESETS } from './presets.js?v=5.8';
+import { Renderer } from './renderer.js?v=5.8';
 import {
   GRAVITY_MODES,
   RESOLUTION_PRESETS,
   formatTemp,
   loadSettings,
   saveSettings,
-} from './settings.js?v=5.7';
-import { Simulation } from './simulation.js?v=5.7';
-import { BRUSH_SHAPES, drawFilledRect, drawLineStroke, floodFill, paintBrush } from './tools.js?v=5.7';
+} from './settings.js?v=5.8';
+import { Simulation } from './simulation.js?v=5.8';
+import { BRUSH_SHAPES, drawFilledRect, drawLineStroke, floodFill, paintBrush } from './tools.js?v=5.8';
 import {
   bindSettingsDialog,
   installDialogFallbacks,
@@ -24,7 +24,7 @@ import {
   saveFavorites,
   saveStamps,
   syncSliderValue,
-} from './ui.js?v=5.7';
+} from './ui.js?v=5.8';
 
 const SHAPE_LABELS = {
   circle: '● Circle',
@@ -1129,9 +1129,15 @@ function updateHud(now = performance.now(), force = false) {
   setTextIfChanged(hudPartsEl, 'parts', `Parts:${sim.particleCount.toLocaleString()}`);
 }
 
+let lastFrameTick = 0;
+
 function frame(now) {
   requestAnimationFrame(frame);
   if (document.hidden) return;
+  if (settings.fpsLock !== false) {
+    if (now - lastFrameTick < 15.5) return;
+    lastFrameTick = now;
+  }
 
   if (!state.paused) {
     const steps = Math.max(1, Math.min(4, settings.simSpeed || 1));

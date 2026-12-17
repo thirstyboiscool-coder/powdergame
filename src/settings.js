@@ -51,6 +51,7 @@ export const DEFAULT_SETTINGS = {
   tempUnit: 'C', // 'C' | 'F' | 'K'
   showHud: true,
   showDebug: false,
+  fpsLock: true,
 
   // Controls
   wheelAction: 'brush', // 'brush' | 'zoom' | 'element'

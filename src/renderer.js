@@ -1,4 +1,4 @@
-import { EL, ELEMENTS, STATE } from './elements.js?v=5.7';
+import { EL, ELEMENTS, STATE } from './elements.js?v=5.8';
 
 export const VIEW_MODES = [
   { id: 0, name: 'Fancy', short: 'FNC', desc: 'Billowy clouds, fire glow, Cherenkov shimmer, and thermal tint' },
@@ -275,16 +275,46 @@ export class Renderer {
           }
         } else {
           if (t === EL.VIBR) {
-            const charge = Math.min(1, Math.max(0, sim.life[i] / 500));
-            const pulse = SIN_LUT[(tick * 7 + x + y) & 255] * 22 * charge;
-            r = 143 + charge * 112 + pulse;
-            g = 71 + charge * 155 + pulse * 0.5;
-            b = 255;
+            const charge = Math.min(1, Math.max(0, sim.life[i] / 650));
+            if (charge < 0.35) {
+              const k = charge / 0.35;
+              const pulse = SIN_LUT[(tick * 6 + x + y) & 255] * 26 * k;
+              r = 143 - k * 25 + pulse * 0.5;
+              g = 71 + k * 75 + pulse;
+              b = 255 - k * 45;
+            } else if (charge < 0.75) {
+              const k = (charge - 0.35) / 0.4;
+              const pulse = SIN_LUT[(tick * 11 + x * 2 + y * 2) & 255] * 24;
+              r = 118 * (1 - k) + 45 * k;
+              g = 146 + k * 105 + pulse * 0.4;
+              b = 210 * (1 - k) + 75 * k;
+              // Procedural glowing green fracture cracks across the Vibranium lattice!
+              const crackHash = ((x * 73 ^ y * 139) + ((x + y) >> 1) * 19) & 15;
+              if (crackHash <= (1 + k * 4)) {
+                r = 155 + k * 85;
+                g = 255;
+                b = 140 + k * 90;
+              }
+            } else {
+              // Critical stage: completely vivid bright pulsing green right before inside-out detonation!
+              const k = (charge - 0.75) / 0.25;
+              const pulse = Math.abs(SIN_LUT[(tick * 16 + x + y) & 255]);
+              r = 85 + k * 145 + pulse * 25;
+              g = 255;
+              b = 115 + k * 125 + pulse * 20;
+            }
           } else if (t === EL.PLUT) {
-            const crit = Math.min(1, Math.max(0, sim.life[i] / 46));
+            const crit = Math.min(1, Math.max(0, sim.life[i] / 95));
             r = 56 + crit * 140;
             g = 232 + crit * 23;
             b = 100 + crit * 155;
+          } else if (t === EL.C4 || t === EL.NITR || t === EL.GUNP || t === EL.BOMB || t === EL.THRM) {
+            if (sim.radCharge && sim.radCharge[i] > 40) {
+              const glint = 0.5 + 0.5 * SIN_LUT[(tick * 8 + x * 3 + y * 5) & 255];
+              r = r * 0.75 + 95 * glint;
+              g = Math.min(255, g * 0.75 + 185 * glint);
+              b = b * 0.65 + 40;
+            }
           } else if (t === EL.GLAS || t === EL.BGLA) {
             if (sim.ctype[i] > 0) {
               r = 118; g = 242; b = 128; // Irradiated green Uranium glass
@@ -447,7 +477,8 @@ export class Renderer {
     const showRad = Boolean(state.settings.showRadiation) || state.settings.viewMode === 9;
     const needsOverlay =
       sim.blueFlash > 0.02 ||
-      (showRad && sim.radCount > 0) ||
+      sim.swCount > 0 ||
+      sim.radCount > 0 ||
       state.settings.showDebug ||
       Boolean(state.shapePreview) ||
       (state.toolMode === 'paste' && Boolean(state.activeStamp) && state.cursor.inside) ||
@@ -524,20 +555,65 @@ export class Renderer {
       ctx.restore();
     }
 
-    // Live bouncing Radiation Rays overlay (only visible when toggled ON or in Nuclear view mode)
-    if (showRad && sim.radCount > 0) {
+    // Expanding Blast & Rainbow Shockwaves
+    if (sim.swCount > 0) {
+      ctx.save();
+      for (let s = 0; s < sim.swCount; s++) {
+        const sx = toPxX(sim.swX[s]);
+        const sy = toPxY(sim.swY[s]);
+        const sr = sim.swR[s] * Math.min(scaleX, scaleY);
+        const alpha = sim.swAlpha[s];
+        const kind = sim.swKind[s];
+        if (kind === 2) {
+          const fp = FIREWORK_PALETTE[(sim.tickCount + s) % FIREWORK_PALETTE.length];
+          ctx.strokeStyle = `rgba(${fp[0]}, ${fp[1]}, ${fp[2]}, ${alpha * 0.85})`;
+          ctx.lineWidth = Math.max(2.2, alpha * 4.5);
+          ctx.beginPath();
+          ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.strokeStyle = `rgba(110, 255, 165, ${alpha * 0.7})`;
+          ctx.lineWidth = Math.max(1.2, alpha * 2.4);
+          ctx.beginPath();
+          ctx.arc(sx, sy, sr * 0.76, 0, Math.PI * 2);
+          ctx.stroke();
+        } else if (kind === 1) {
+          ctx.strokeStyle = `rgba(115, 225, 255, ${alpha * 0.8})`;
+          ctx.lineWidth = Math.max(1.8, alpha * 3.5);
+          ctx.beginPath();
+          ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+          ctx.stroke();
+        } else {
+          ctx.strokeStyle = `rgba(255, 195, 110, ${alpha * 0.65})`;
+          ctx.lineWidth = Math.max(1.4, alpha * 2.8);
+          ctx.beginPath();
+          ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    // Live bouncing Radiation Rays (normal rays visible when toggled; Vibranium rainbow cascade rays always visible!)
+    if (sim.radCount > 0) {
       ctx.save();
       ctx.lineWidth = Math.max(1.2, dpr * 1.1);
       for (let r = 0; r < sim.radCount; r++) {
+        const rc = sim.radColor ? sim.radColor[r] : 0;
+        if (!showRad && rc === 0) continue;
         const rx = toPxX(sim.radX[r]);
         const ry = toPxY(sim.radY[r]);
-        const alpha = Math.min(0.95, sim.radEnergy[r] * 0.55);
-        ctx.strokeStyle = sim.radEnergy[r] > 1.8
-          ? `rgba(125, 255, 215, ${alpha})`
-          : `rgba(110, 255, 85, ${alpha})`;
+        const alpha = Math.min(0.96, sim.radEnergy[r] * 0.55);
+        if (rc > 0) {
+          const fp = FIREWORK_PALETTE[(rc + (sim.tickCount >> 1)) % FIREWORK_PALETTE.length];
+          ctx.strokeStyle = `rgba(${fp[0]}, ${fp[1]}, ${fp[2]}, ${alpha})`;
+        } else {
+          ctx.strokeStyle = sim.radEnergy[r] > 1.8
+            ? `rgba(125, 255, 215, ${alpha})`
+            : `rgba(110, 255, 85, ${alpha})`;
+        }
         ctx.beginPath();
         ctx.moveTo(rx, ry);
-        ctx.lineTo(rx - sim.radVx[r] * scaleX * 1.3, ry - sim.radVy[r] * scaleY * 1.3);
+        ctx.lineTo(rx - sim.radVx[r] * scaleX * 1.35, ry - sim.radVy[r] * scaleY * 1.35);
         ctx.stroke();
       }
       ctx.restore();

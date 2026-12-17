@@ -8,7 +8,7 @@
   <title>PowderForge — Falling Sand &amp; Physics Sandbox</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="manifest" href="/site.webmanifest">
-  <link rel="stylesheet" href="styles/main.css?v=5.7">
+  <link rel="stylesheet" href="styles/main.css?v=5.8">
 </head>
 <body>
   <div class="app-shell">
@@ -412,6 +412,14 @@
               </div>
               <input type="checkbox" id="set-show-debug" switch>
             </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <label for="set-fps-lock">Lock Frame Rate to 60 FPS</label>
+                <p>Caps simulation speed to a smooth 60 FPS on 120Hz/144Hz/240Hz monitors.</p>
+              </div>
+              <input type="checkbox" id="set-fps-lock" switch>
+            </div>
           </section>
 
           <!-- Tab 3: Controls & Audio -->
@@ -506,7 +514,7 @@
       <header class="dialog-header">
         <div>
           <h1 id="info-title">Element Encyclopedia</h1>
-          <p class="dialog-subtitle">Explore all 88 elements, physical properties, and cross-reactions</p>
+          <p class="dialog-subtitle">Explore all 95 elements, physical properties, and cross-reactions</p>
         </div>
         <button type="button" id="btn-close-info" class="close-btn" autofocus aria-label="Close encyclopedia">✕</button>
       </header>
@@ -622,6 +630,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="src/main.js?v=5.7"></script>
+  <script type="module" src="src/main.js?v=5.8"></script>
 </body>
 </html>

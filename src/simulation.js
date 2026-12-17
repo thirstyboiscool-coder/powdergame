@@ -1,4 +1,4 @@
-import { EL, ELEMENTS, STATE } from './elements.js?v=5.7';
+import { EL, ELEMENTS, STATE } from './elements.js?v=5.8';
 
 const DX4 = [0, 1, 0, -1];
 const DY4 = [-1, 0, 1, 0];
@@ -6,6 +6,7 @@ const DX8 = [-1, 0, 1, -1, 1, -1, 0, 1];
 const DY8 = [-1, -1, -1, 0, 0, 1, 1, 1];
 
 const MAX_RAD_RAYS = 1500;
+const MAX_SHOCKWAVES = 24;
 
 export class Simulation {
   constructor(width = 320, height = 200, settings = null) {
@@ -106,6 +107,16 @@ export class Simulation {
     this.radVy = new Float32Array(MAX_RAD_RAYS);
     this.radEnergy = new Float32Array(MAX_RAD_RAYS);
     this.radLife = new Int16Array(MAX_RAD_RAYS);
+    this.radColor = new Uint8Array(MAX_RAD_RAYS);
+
+    // Expanding blast shockwave ring pool
+    this.swCount = 0;
+    this.swX = new Float32Array(MAX_SHOCKWAVES);
+    this.swY = new Float32Array(MAX_SHOCKWAVES);
+    this.swR = new Float32Array(MAX_SHOCKWAVES);
+    this.swMaxR = new Float32Array(MAX_SHOCKWAVES);
+    this.swAlpha = new Float32Array(MAX_SHOCKWAVES);
+    this.swKind = new Uint8Array(MAX_SHOCKWAVES);
 
     // Active 8x8 dirty chunk tracking
     this.cw = Math.ceil(width / 8);
@@ -132,6 +143,7 @@ export class Simulation {
     this.airPress.fill(0);
     this.radField.fill(0);
     this.radCount = 0;
+    this.swCount = 0;
     this.blueFlash = 0;
     this.chunkActive.fill(0);
     this.chunkNext.fill(0);
@@ -258,20 +270,54 @@ export class Simulation {
     return this.radField[ay * this.aw + ax];
   }
 
-  spawnRadiationRay(x, y, energy = 1.0, life = 75, vx = null, vy = null) {
-    if (this.settings.radiationEnabled === false) return;
+  spawnShockwave(cx, cy, maxR = 24, kind = 0) {
+    let slot = this.swCount;
+    if (slot >= MAX_SHOCKWAVES) {
+      slot = this.randInt(MAX_SHOCKWAVES);
+    } else {
+      this.swCount++;
+    }
+    this.swX[slot] = cx + 0.5;
+    this.swY[slot] = cy + 0.5;
+    this.swR[slot] = 2;
+    this.swMaxR[slot] = Math.max(8, maxR);
+    this.swAlpha[slot] = 1.0;
+    this.swKind[slot] = kind;
+    this.visualVersion++;
+  }
+
+  stepShockwaves() {
+    if (this.swCount === 0) return;
+    let write = 0;
+    for (let s = 0; s < this.swCount; s++) {
+      const r = this.swR[s] + Math.max(1.2, (this.swMaxR[s] - this.swR[s]) * 0.16);
+      const alpha = Math.max(0, 1 - r / this.swMaxR[s]);
+      if (alpha <= 0.03 || r >= this.swMaxR[s]) continue;
+      this.swX[write] = this.swX[s];
+      this.swY[write] = this.swY[s];
+      this.swR[write] = r;
+      this.swMaxR[write] = this.swMaxR[s];
+      this.swAlpha[write] = alpha;
+      this.swKind[write] = this.swKind[s];
+      write++;
+    }
+    this.swCount = write;
+    this.visualVersion++;
+  }
+
+  spawnRadiationRay(x, y, energy = 1.0, life = 75, vx = null, vy = null, color = 0) {
+    if (this.settings.radiationEnabled === false && color === 0) return;
     this.radFieldDirty = true;
     this.visualVersion++;
     if (this.radCount >= MAX_RAD_RAYS) {
-      // Overwrite a random slot when saturated so new bursts always appear
       const slot = this.randInt(MAX_RAD_RAYS);
-      this.setRay(slot, x, y, energy, life, vx, vy);
+      this.setRay(slot, x, y, energy, life, vx, vy, color);
       return;
     }
-    this.setRay(this.radCount++, x, y, energy, life, vx, vy);
+    this.setRay(this.radCount++, x, y, energy, life, vx, vy, color);
   }
 
-  setRay(slot, x, y, energy, life, vx, vy) {
+  setRay(slot, x, y, energy, life, vx, vy, color = 0) {
     if (vx === null || vy === null) {
       const ang = this.randFloat() * Math.PI * 2;
       const spd = 2.4 + this.randFloat() * 1.1;
@@ -284,13 +330,15 @@ export class Simulation {
     this.radVy[slot] = vy;
     this.radEnergy[slot] = energy;
     this.radLife[slot] = life;
+    this.radColor[slot] = color;
   }
 
-  emitRadiationBurst(cx, cy, count = 24, energy = 2.0, life = 90) {
+  emitRadiationBurst(cx, cy, count = 24, energy = 2.0, life = 90, color = 0) {
     for (let k = 0; k < count; k++) {
       const ang = (k / count) * Math.PI * 2 + (this.randFloat() - 0.5) * 0.15;
       const spd = 2.6 + this.randFloat() * 1.2;
-      this.spawnRadiationRay(cx, cy, energy, life, Math.cos(ang) * spd, Math.sin(ang) * spd);
+      const c = color === -1 ? 1 + (k % 6) : color;
+      this.spawnRadiationRay(cx, cy, energy, life, Math.cos(ang) * spd, Math.sin(ang) * spd, c);
     }
   }
 
@@ -467,7 +515,7 @@ export class Simulation {
   }
 
   // --- Explosion / Shockwave ---
-  explode(cx, cy, radius, power = 1.0, heat = 1200, fireChance = 0.55) {
+  explode(cx, cy, radius, power = 1.0, heat = 1200, fireChance = 0.55, shockKind = 0) {
     this.airDirty = true;
     this.heatDirty = true;
     this.visualVersion++;
@@ -475,6 +523,7 @@ export class Simulation {
     const r = Math.max(2, Math.round(radius * Math.sqrt(mult)));
     const pScale = power * mult;
     this.emitEvent('explosion', Math.min(1, pScale * 0.4));
+    this.spawnShockwave(cx, cy, r * 1.55 + 6, shockKind);
 
     if (this.settings.pressureEnabled || this.settings.airEnabled) {
       const airR = Math.max(2, Math.ceil(r / 3));
@@ -517,43 +566,51 @@ export class Simulation {
 
         // Vibranium absorbs shock & heat from blasts
         if (t === EL.VIBR) {
-          this.life[i] = Math.min(1000, this.life[i] + ((150 * pScale * falloff) | 0));
+          this.life[i] = Math.min(1000, this.life[i] + ((165 * pScale * falloff) | 0));
           continue;
         }
 
         if (el.blastResist) continue;
 
         if (t === EL.NITR || t === EL.GUNP || t === EL.C4 || t === EL.BOMB) {
+          const isEnriched = this.radCharge[i] > 40;
           this.type[i] = EL.FIRE;
-          this.life[i] = 25;
-          this.vx[i] = (dx / (d || 1)) * 3 * falloff;
-          this.vy[i] = (dy / (d || 1)) * 3 * falloff;
+          this.life[i] = isEnriched ? 55 : 30;
+          this.ctype[i] = isEnriched ? 1 + this.randInt(6) : 0;
+          this.vx[i] = (dx / (d || 1)) * (isEnriched ? 4.4 : 3.2) * falloff;
+          this.vy[i] = (dy / (d || 1)) * (isEnriched ? 4.4 : 3.2) * falloff;
+          if (isEnriched && this.randFloat() < 0.35) {
+            this.spawnRadiationRay(x, y, 2.0, 75, null, null, 4);
+          }
           continue;
         }
 
-        if (d < r * 0.65) {
+        if (d < r * 0.68) {
           if (t === EL.METL || t === EL.IRON || t === EL.COPP) {
-            if (this.randFloat() < 0.45 * falloff) {
-              this.type[i] = EL.BRMT;
-              this.vx[i] = (dx / (d || 1)) * 3.5;
-              this.vy[i] = (dy / (d || 1)) * 3.5 - 1;
+            if (this.randFloat() < (pScale > 2.2 ? 0.72 : 0.48) * falloff) {
+              this.type[i] = pScale > 2.5 && this.randFloat() < 0.25 ? EL.LAVA : EL.BRMT;
+              this.vx[i] = (dx / (d || 1)) * 3.8;
+              this.vy[i] = (dy / (d || 1)) * 3.8 - 1.1;
             }
             continue;
           }
           if (t !== EL.EMPT) this.particleCount--;
           if (this.randFloat() < fireChance * falloff) {
-            this.type[i] = this.randFloat() < 0.25 ? EL.PLSM : EL.FIRE;
-            this.life[i] = 18 + this.randInt(24);
+            this.type[i] = this.randFloat() < 0.28 ? EL.PLSM : EL.FIRE;
+            this.life[i] = 32 + this.randInt(34);
+            if (shockKind === 2 || pScale >= 2.2) {
+              this.ctype[i] = 1 + this.randInt(6);
+            }
             this.particleCount++;
           } else {
-            this.type[i] = this.randFloat() < 0.3 ? EL.SMKE : EL.EMPT;
+            this.type[i] = this.randFloat() < 0.36 ? EL.SMKE : EL.EMPT;
             if (this.type[i] === EL.SMKE) {
-              this.life[i] = 60 + this.randInt(40);
+              this.life[i] = 75 + this.randInt(55);
               this.particleCount++;
             }
           }
-          this.vx[i] = (dx / (d || 1)) * 3.2 * falloff;
-          this.vy[i] = (dy / (d || 1)) * 3.2 * falloff;
+          this.vx[i] = (dx / (d || 1)) * 3.6 * falloff;
+          this.vy[i] = (dy / (d || 1)) * 3.6 * falloff;
         } else if (t !== EL.EMPT && el.state !== STATE.SOLID) {
           this.vx[i] += (dx / (d || 1)) * 3.2 * falloff;
           this.vy[i] += (dy / (d || 1)) * 3.2 * falloff - 0.5;
@@ -602,25 +659,26 @@ export class Simulation {
     }
   }
 
-  // --- Giant Multi-Stage Vibranium Bomb Detonation ---
+  // --- Inside-Out Rainbow Cascade Vibranium Detonation ---
   detonateVibranium(cx, cy) {
     const ci = cy * this.width + cx;
     this.type[ci] = EL.PLSM;
-    this.life[ci] = 40;
-    this.temp[ci] = 6000;
+    this.life[ci] = 55;
+    this.temp[ci] = 7200;
     this.ctype[ci] = 1 + this.randInt(6);
 
-    // Blue criticality flash + massive blast hurling packed payloads outward
-    this.blueFlash = Math.max(this.blueFlash, 0.95);
+    // Cherenkov flash + rainbow shockwave + devastating blast
+    this.blueFlash = Math.max(this.blueFlash, 0.98);
     this.flashX = cx;
     this.flashY = cy;
 
-    this.explode(cx, cy, 24, 2.8, 4800, 0.72);
-    this.emitRadiationBurst(cx, cy, 42, 3.0, 110);
+    this.explode(cx, cy, 28, 3.4, 6200, 0.84, 2);
+    // Bouncing rainbow rays (-1 => cycles 1..6) that ricochet inside remaining VIBR & supercharge it!
+    this.emitRadiationBurst(cx, cy, 32, 3.2, 120, -1);
 
-    const rays = 20;
+    const rays = 24;
     for (let k = 0; k < rays; k++) {
-      const ang = (k / rays) * Math.PI * 2 + (this.randFloat() - 0.5) * 0.18;
+      const ang = (k / rays) * Math.PI * 2 + (this.randFloat() - 0.5) * 0.16;
       const cos = Math.cos(ang);
       const sin = Math.sin(ang);
       const rx = this.resolveX(Math.round(cx + cos * 3));
@@ -628,26 +686,26 @@ export class Simulation {
       if (!this.inBounds(rx, ry)) continue;
       const ri = ry * this.width + rx;
       if (this.type[ri] === EL.EMPT || ELEMENTS[this.type[ri]].state === STATE.GAS) {
-        const elem = k % 3 === 0 ? EL.NEUT : k % 3 === 1 ? EL.PHOT : EL.FIRE;
+        const elem = k % 4 === 0 ? EL.NEUT : k % 2 === 0 ? EL.PHOT : EL.PLSM;
         this.setCell(rx, ry, elem, {
-          vx: cos * 3.8,
-          vy: sin * 3.8,
-          life: 44 + this.randInt(30),
+          vx: cos * 4.0,
+          vy: sin * 4.0,
+          life: 52 + this.randInt(34),
           ctype: 1 + (k % 6),
         });
       }
     }
 
-    // Cascade neighboring Vibranium cells
-    for (let dy = -6; dy <= 6; dy++) {
+    // Inside-out outer shell charge cascade (pushes remaining outer VIBR closer to rupture)
+    for (let dy = -8; dy <= 8; dy++) {
       const ny = cy + dy;
       if (ny < 0 || ny >= this.height) continue;
-      for (let dx = -6; dx <= 6; dx++) {
+      for (let dx = -8; dx <= 8; dx++) {
         const nx = this.resolveX(cx + dx);
         if (!this.inBounds(nx, ny)) continue;
         const ni = ny * this.width + nx;
         if (this.type[ni] === EL.VIBR) {
-          this.life[ni] = Math.min(1000, this.life[ni] + 420);
+          this.life[ni] = Math.min(1000, this.life[ni] + 240);
         }
       }
     }
@@ -677,8 +735,9 @@ export class Simulation {
       this.visualVersion++;
     }
 
-    if (this.settings.radiationEnabled === false) {
-      this.radCount = 0;
+    this.stepShockwaves();
+
+    if (this.settings.radiationEnabled === false && this.radCount === 0) {
       return;
     }
     if (this.radCount === 0) return;
@@ -697,6 +756,7 @@ export class Simulation {
       let vy = this.radVy[r];
       let energy = this.radEnergy[r];
       let life = this.radLife[r] - 1;
+      const color = this.radColor[r];
 
       if (life <= 0 || energy <= 0.1) continue;
 
@@ -737,9 +797,10 @@ export class Simulation {
         if (nt !== EL.EMPT) {
           this.markChunk(nx, ny);
 
-          // 1. VIBRANIUM: Nearly perfect bounce + absorbs vibrational charge!
+          // 1. VIBRANIUM: Nearly perfect bounce + absorbs vibrational charge (rainbow rays supercharge!)
           if (nt === EL.VIBR) {
-            this.life[ni] = Math.min(1000, this.life[ni] + Math.max(1, (7 * energy) | 0));
+            const gain = color > 0 ? Math.max(45, (32 * energy) | 0) : Math.max(1, (7 * energy) | 0);
+            this.life[ni] = Math.min(1000, this.life[ni] + gain);
             const prevX = Math.max(0, Math.min(w - 1, curX));
             const prevY = Math.max(0, Math.min(h - 1, curY));
             const hitX = this.type[prevY * w + nx] !== EL.EMPT;
@@ -753,6 +814,13 @@ export class Simulation {
             energy *= 0.96; // Almost lossless bounce inside Vibranium!
             life -= 1;
             bounced = true;
+            break;
+          }
+
+          // 1b. CONTROL ROD (CTRL): Boron-cadmium absorber halts rays cleanly
+          if (nt === EL.CTRL) {
+            this.temp[ni] += energy * 2.5;
+            terminated = true;
             break;
           }
 
@@ -798,14 +866,19 @@ export class Simulation {
               this.spawnRadiationRay(nx, ny, energy * 0.92, 70);
             }
             energy *= 0.78;
-          } else if (nt === EL.URAN) {
-            this.temp[ni] += energy * 2.0;
-            this.life[ni] = Math.min(250, this.life[ni] + Math.max(1, (1.5 * energy) | 0));
-            if (this.life[ni] >= 120 && this.randFloat() < 0.04) {
-              this.type[ni] = EL.PLUT; // Breeds U -> Pu!
+          } else if (nt === EL.URAN || nt === EL.ENRC) {
+            const isEnrc = nt === EL.ENRC;
+            this.temp[ni] += energy * (isEnrc ? 3.2 : 2.0);
+            this.life[ni] = Math.min(250, this.life[ni] + Math.max(1, ((isEnrc ? 2.8 : 1.5) * energy) | 0));
+            if (this.life[ni] >= (isEnrc ? 75 : 120) && this.randFloat() < (isEnrc ? 0.1 : 0.04)) {
+              this.type[ni] = EL.PLUT; // Breeds U/ENRC -> Pu!
               this.life[ni] = 15;
             }
             energy *= 0.75;
+          } else if (nt === EL.TRIT) {
+            this.temp[ni] += energy * 3.5;
+            this.life[ni] = Math.min(250, this.life[ni] + Math.max(1, (3.5 * energy) | 0));
+            energy *= 0.88;
           } else if (nt === EL.DEUT) {
             this.temp[ni] += energy * 3.8;
             this.life[ni] = Math.min(250, this.life[ni] + Math.max(1, (3.0 * energy) | 0));
@@ -915,6 +988,7 @@ export class Simulation {
       this.radVy[write] = vy;
       this.radEnergy[write] = bounced ? energy : energy * 0.992;
       this.radLife[write] = life;
+      this.radColor[write] = color;
       write++;
     }
 
@@ -1299,24 +1373,60 @@ export class Simulation {
         }
         break;
       case EL.C4:
-        if (temp > 240) { this.explode(x, y, 16, 1.8, 2200, 0.75); return true; }
+        if (temp > 240) {
+          const enr = this.radCharge[i] > 40;
+          this.explode(x, y, enr ? 27 : 16, enr ? 3.8 : 1.8, enr ? 4200 : 2200, 0.8, enr ? 1 : 0);
+          if (enr) this.emitRadiationBurst(x, y, 22, 2.2, 85);
+          return true;
+        }
         break;
       case EL.NITR:
-        if (temp > 160) { this.explode(x, y, 11, 1.4, 1700, 0.7); return true; }
+        if (temp > 160) {
+          const enr = this.radCharge[i] > 40;
+          this.explode(x, y, enr ? 20 : 11, enr ? 3.0 : 1.4, enr ? 3400 : 1700, 0.78, enr ? 1 : 0);
+          if (enr) this.emitRadiationBurst(x, y, 18, 2.0, 80);
+          return true;
+        }
         break;
       case EL.GUNP:
-        if (temp > 270) { this.explode(x, y, 6, 0.9, 1100, 0.8); return true; }
+        if (temp > 270) {
+          const enr = this.radCharge[i] > 40;
+          this.explode(x, y, enr ? 12 : 6, enr ? 2.0 : 0.9, enr ? 2300 : 1100, 0.82, enr ? 1 : 0);
+          if (enr) this.emitRadiationBurst(x, y, 12, 1.8, 70);
+          return true;
+        }
         break;
       case EL.BOMB:
-        if (temp > 260) { this.explode(x, y, 14, 1.6, 1800, 0.65); return true; }
+        if (temp > 260) {
+          const enr = this.radCharge[i] > 40;
+          this.explode(x, y, enr ? 24 : 14, enr ? 3.4 : 1.6, enr ? 3600 : 1800, 0.75, enr ? 1 : 0);
+          if (enr) this.emitRadiationBurst(x, y, 20, 2.1, 80);
+          return true;
+        }
         break;
       case EL.THRM:
         if (temp > 280) {
+          const enr = this.radCharge[i] > 40;
+          if (enr) {
+            this.explode(x, y, 14, 2.4, 3800, 0.85, 1);
+            this.emitRadiationBurst(x, y, 14, 1.8, 75);
+            return true;
+          }
           this.type[i] = EL.LAVA;
           this.temp[i] = 2850;
           if (y > 0 && this.type[(y - 1) * this.width + x] === EL.EMPT) {
             this.setCell(x, y - 1, EL.FIRE, { temp: 2600, life: 45 });
           }
+          return true;
+        }
+        break;
+      case EL.URAN:
+      case EL.PLUT:
+      case EL.ENRC:
+        if (temp > 1150) {
+          this.type[i] = EL.NUKW;
+          this.temp[i] = Math.max(this.temp[i], 350);
+          this.radCharge[i] = 180;
           return true;
         }
         break;
@@ -1379,6 +1489,7 @@ export class Simulation {
     if (
       this.particleCount === 0 &&
       this.radCount === 0 &&
+      this.swCount === 0 &&
       this.blueFlash <= 0 &&
       !this.airDirty &&
       !this.heatDirty &&
@@ -1439,6 +1550,21 @@ export class Simulation {
 
             if (t === EL.VIBR) {
               this.stepVibranium(x, y, i);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.RTG) {
+              this.stepRTG(x, y, i);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.CTRL) {
+              this.stepControlRod(x, y, i);
+              this.markChunk(x, y);
+              continue;
+            }
+            if (t === EL.AMRC) {
+              this.stepAmericium(x, y, i);
               this.markChunk(x, y);
               continue;
             }
@@ -1541,6 +1667,25 @@ export class Simulation {
                 }
               }
               this.markChunk(x, y);
+            } else if (t === EL.ENRC) {
+              if (this.life[i] > 0 && (this.tickCount & 3) === 0) this.life[i]--;
+              if (this.randFloat() < 0.016) this.spawnRadiationRay(x, y, 1.15, 70);
+              if (this.randFloat() < 0.005) this.temp[i] += 10;
+              this.markChunk(x, y);
+            } else if (t === EL.TRIT) {
+              if (this.randFloat() < 0.025) this.spawnRadiationRay(x, y, 1.0, 55);
+              this.stepTritium(x, y, i);
+              this.markChunk(x, y);
+              if (this.type[i] !== EL.TRIT) continue;
+            } else if (t === EL.NUKW) {
+              if (this.randFloat() < 0.018) this.spawnRadiationRay(x, y, 1.0, 55);
+              this.stepNuclearWaste(x, y, i);
+              this.markChunk(x, y);
+            } else if (t === EL.HELI) {
+              this.stepHelium(x, y, i);
+              this.markChunk(x, y);
+            } else if (t === EL.C4 || t === EL.NITR || t === EL.GUNP || t === EL.BOMB || t === EL.THRM) {
+              this.checkExplosiveEnrichment(x, y, i);
             } else if (t === EL.DEUT) {
               if (this.life[i] > 0) this.life[i]--;
               this.markChunk(x, y);
@@ -1915,6 +2060,157 @@ export class Simulation {
     }
   }
 
+  // --- New Nuclear & Enrichment Behaviors ---
+  stepRTG(x, y, i) {
+    let fueled = this.temp[i] > 90 || this.radCharge[i] > 30;
+    if (!fueled) {
+      for (let d = 0; d < 4; d++) {
+        const nx = this.resolveX(x + DX4[d]);
+        const ny = y + DY4[d];
+        if (!this.inBounds(nx, ny)) continue;
+        const ni = ny * this.width + nx;
+        const nt = this.type[ni];
+        if (
+          nt === EL.PLUT || nt === EL.RADM || nt === EL.AMRC || nt === EL.ENRC ||
+          nt === EL.TRIT || nt === EL.NUKW || nt === EL.URAN || this.radCharge[ni] > 35
+        ) {
+          fueled = true;
+          break;
+        }
+      }
+    }
+    if (!fueled || (this.tickCount % 8) !== 0) return;
+
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (!this.inBounds(nx, ny)) continue;
+      const ni = ny * this.width + nx;
+      const nt = this.type[ni];
+      if (nt === EL.WIRE || nt === EL.PSCN || nt === EL.METL || nt === EL.COPP || nt === EL.INST) {
+        if (nt === EL.INST) {
+          this.sparkInstantWire(nx, ny);
+        } else {
+          this.ctype[ni] = nt;
+          this.type[ni] = EL.SPRK;
+          this.life[ni] = 4;
+        }
+      }
+    }
+  }
+
+  stepControlRod(x, y, i) {
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (!this.inBounds(nx, ny)) continue;
+      const ni = ny * this.width + nx;
+      const nt = this.type[ni];
+      if (nt === EL.PLUT || nt === EL.URAN || nt === EL.ENRC || nt === EL.DEUT) {
+        if (this.life[ni] > 0) this.life[ni] = Math.max(0, this.life[ni] - 8);
+      }
+      if (this.temp[ni] > 60) {
+        this.temp[ni] -= (this.temp[ni] - 40) * 0.08;
+      }
+    }
+  }
+
+  stepAmericium(x, y, i) {
+    if (this.randFloat() < 0.028) this.spawnRadiationRay(x, y, 1.05, 60);
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (!this.inBounds(nx, ny)) continue;
+      const ni = ny * this.width + nx;
+      const nt = this.type[ni];
+      if ((nt === EL.O2 || nt === EL.GAS || nt === EL.TRIT) && this.randFloat() < 0.012) {
+        this.type[ni] = EL.SPRK;
+        this.ctype[ni] = EL.EMPT;
+        this.life[ni] = 4;
+      } else if ((nt === EL.WIRE || nt === EL.PSCN) && this.randFloat() < 0.04) {
+        this.ctype[ni] = nt;
+        this.type[ni] = EL.SPRK;
+        this.life[ni] = 4;
+      } else if (nt === EL.VIBR && (this.tickCount & 1)) {
+        this.life[ni] = Math.min(1000, this.life[ni] + 1);
+      }
+    }
+  }
+
+  stepTritium(x, y, i) {
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (!this.inBounds(nx, ny)) continue;
+      const ni = ny * this.width + nx;
+      const nt = this.type[ni];
+      if (nt === EL.DEUT && (this.temp[i] > 100 || this.temp[ni] > 100 || this.life[ni] > 25)) {
+        this.blueFlash = Math.max(this.blueFlash, 0.95);
+        this.flashX = nx;
+        this.flashY = ny;
+        this.explode(nx, ny, 18, 2.5, 5800, 0.72, 1);
+        this.emitRadiationBurst(nx, ny, 28, 2.8, 95);
+        for (let d2 = 0; d2 < 8; d2++) {
+          const hx = this.resolveX(nx + DX8[d2]);
+          const hy = ny + DY8[d2];
+          if (this.inBounds(hx, hy)) this.setCell(hx, hy, EL.HELI, { temp: 180 });
+        }
+        return;
+      }
+      if (nt === EL.WATR && this.randFloat() < 0.02) {
+        this.type[ni] = EL.HWTR;
+      }
+    }
+  }
+
+  stepNuclearWaste(x, y, i) {
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (!this.inBounds(nx, ny)) continue;
+      const ni = ny * this.width + nx;
+      const nt = this.type[ni];
+      if (nt === EL.WATR || nt === EL.SLTW) {
+        this.temp[ni] += 28;
+        this.radCharge[ni] = Math.min(255, this.radCharge[ni] + 6);
+      } else if ((nt === EL.WOOD || nt === EL.IRON || nt === EL.BRMT || nt === EL.BGLA) && this.randFloat() < 0.02) {
+        this.type[ni] = EL.EMPT;
+        this.particleCount--;
+      }
+    }
+  }
+
+  stepHelium(x, y, i) {
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (!this.inBounds(nx, ny)) continue;
+      const ni = ny * this.width + nx;
+      const nt = this.type[ni];
+      if (nt === EL.FIRE) {
+        this.type[ni] = EL.SMKE;
+        this.life[ni] = 24;
+      } else if (this.temp[ni] > 60) {
+        this.temp[ni] -= Math.min(18, (this.temp[ni] - 35) * 0.12);
+      }
+    }
+  }
+
+  checkExplosiveEnrichment(x, y, i) {
+    if (this.radCharge[i] >= 120) return;
+    for (let d = 0; d < 4; d++) {
+      const nx = this.resolveX(x + DX4[d]);
+      const ny = y + DY4[d];
+      if (!this.inBounds(nx, ny)) continue;
+      const ni = ny * this.width + nx;
+      const nt = this.type[ni];
+      if (nt === EL.ENRC || nt === EL.PLUT || nt === EL.RADM || nt === EL.TRIT || nt === EL.NUKW || this.radCharge[ni] > 80) {
+        this.radCharge[i] = Math.min(255, this.radCharge[i] + 45);
+        this.markChunk(x, y);
+      }
+    }
+  }
+
   // --- Vibranium Energy Absorption, Resonance & Self-Detonating Bombs ---
   stepVibranium(x, y, i) {
     if (this.temp[i] > 70) {
@@ -2271,13 +2567,30 @@ export class Simulation {
     const ni = ny * this.width + nx;
     const nt = this.type[ni];
 
+    if (nt === EL.CTRL) {
+      this.type[i] = EL.EMPT;
+      this.particleCount--;
+      this.temp[ni] += 25;
+      return;
+    }
+
     if (nt === EL.PLUT) {
       this.life[ni] = Math.min(250, this.life[ni] + 55);
       this.temp[ni] += 90;
-      if (this.life[ni] >= 135) {
+      if (this.life[ni] >= 95) {
         this.triggerCriticality(nx, ny);
       } else {
         this.emitRadiationBurst(nx, ny, 4, 1.4, 65);
+      }
+      return;
+    }
+
+    if (nt === EL.ENRC) {
+      this.life[ni] = Math.min(250, this.life[ni] + 40);
+      this.temp[ni] += 70;
+      if (this.life[ni] >= 75) {
+        this.type[ni] = EL.PLUT;
+        this.life[ni] = 20;
       }
       return;
     }
@@ -2561,6 +2874,14 @@ export class Simulation {
       const ni = ny * this.width + nx;
       const nt = this.type[ni];
       if (nt === EL.EMPT || ELEMENTS[nt].acidResist) continue;
+
+      if (nt === EL.URAN && this.randFloat() < chance) {
+        this.type[ni] = EL.ENRC;
+        this.temp[ni] += 30;
+        this.type[i] = EL.SMKE;
+        this.life[i] = 28;
+        return;
+      }
 
       if (this.randFloat() < chance) {
         this.emitEvent('acid', 0.15);
